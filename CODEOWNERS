@@ -1,0 +1,22 @@
+# GitHub CODEOWNERS - GhostHands
+
+# Default owner for everything
+*       @codewithsyedabdullah
+
+# Agent / AI / orchestration / DSA (Owner)
+/agent/         @codewithsyedabdullah
+/algorithms/    @codewithsyedabdullah
+
+# Desktop automation & perception (Teammate 3)
+/perception/    @abdullahjamil-l
+/execution/     @abdullahjamil-l
+
+# UI + Verification/Recovery + Storage/Config + Tests/CI/Docs (Teammate 2)
+/interface/     @Naqiii-ii
+/verification/  @Naqiii-ii
+/storage/       @Naqiii-ii
+/tests/         @Naqiii-ii
+
+# Docs / CI (Teammate 2 + Owner review)
+/docs/          @Naqiii-ii @codewithsyedabdullah
+/.github/       @Naqiii-ii @codewithsyedabdullah
