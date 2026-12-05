@@ -25,6 +25,17 @@ from settings_store import UserSettings
 DEFAULT_LIVE_MODEL = "gemini-live-1"
 FALLBACK_LIVE_MODEL = "gemini-4-live"
 SUPPORTED_VOICES = ("Puck", "Charon", "Kore", "Fenrir", "Aoede")
+AUDIO_OUT_QUEUE_SIZE = 64
+STABLE_CONNECTION_S = 8.0
+
+
+class GeminiLiveError(RuntimeError):
+    """Live connection/protocol error carrying an optional server code and recovery hint."""
+
+    def __init__(self, message: str, code: Any = None, recoverable: bool = True) -> None:
+        super().__init__(message)
+        self.code = code
+        self.recoverable = recoverable
 INPUT_SAMPLE_RATE = 16000
 OUTPUT_SAMPLE_RATE = 24000
 WS_BASE_URL = (
@@ -554,6 +565,8 @@ class GeminiLiveSession:
         on_status: Callable[[str], None] | None = None,
         on_transcript: Callable[[str, str], None] | None = None,
         on_confirm: Callable[[str], bool] | None = None,
+        on_state: Callable[[str, str], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
     ) -> None:
         self.settings = settings
         self.api_key = resolve_api_key(settings, api_key)
@@ -564,6 +577,8 @@ class GeminiLiveSession:
         self.on_status = on_status
         self.on_transcript = on_transcript
         self.on_confirm = on_confirm
+        self.on_state = on_state
+        self.on_error = on_error
         self.orchestrator = AgentOrchestrator(settings)
         self.stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -571,12 +586,54 @@ class GeminiLiveSession:
         self.last_usage: dict[str, Any] | None = None
         self.renew_requested: bool = False
         self.cancelled_call_ids: list[str] = []
+        self.connected = False
+        self.last_error = ""
+        self.reconnect_count = 0
+        self._minimal_setup = False
+        self._connected_since = 0.0
+        self._text_queue: asyncio.Queue[str] | None = None
+        self._pending_texts: list[str] = []
+        self._pending_lock = threading.Lock()
 
     def _status(self, msg: str) -> None:
         if self.on_status:
             self.on_status(msg)
         else:
             print(f"[GeminiLive] {msg}")
+
+    def _emit_state(self, state: str, message: str = "") -> None:
+        """Notify observers of connection state changes ('connecting', 'live', 'reconnecting', 'error', 'off')."""
+        if self.on_state:
+            try:
+                self.on_state(state, message)
+            except Exception:
+                pass
+        if state == "error" and self.on_error:
+            try:
+                self.on_error(message)
+            except Exception:
+                pass
+
+    def send_text(self, text: str) -> bool:
+        """Queue typed text into the active Live session (no competing REST call)."""
+        clean = (text or "").strip()
+        if not clean:
+            return False
+        with self._pending_lock:
+            if len(self._pending_texts) >= 32:
+                self._pending_texts.pop(0)
+            self._pending_texts.append(clean)
+        q = self._text_queue
+        loop = getattr(self, "_loop", None)
+        if q is not None and loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(q.put_nowait, clean)
+                with self._pending_lock:
+                    if clean in self._pending_texts:
+                        self._pending_texts.remove(clean)
+            except RuntimeError:
+                pass
+        return True
 
     def _transcript(self, role: str, text: str) -> None:
         clean = (text or "").strip()
@@ -589,15 +646,21 @@ class GeminiLiveSession:
 
     async def _ws_send_safe(self, ws: Any, text: str) -> None:
         lock = getattr(self, "_ws_lock", None)
-        if lock is not None:
-            async with lock:
+        try:
+            if lock is not None:
+                async with lock:
+                    await ws.send(text)
+            else:
                 await ws.send(text)
-        else:
-            await ws.send(text)
+        except GeminiLiveError:
+            raise
+        except Exception as exc:
+            raise GeminiLiveError(f"Live send failed: {exc}", recoverable=True) from exc
 
     def stop(self) -> None:
         """Signal the active Live session to stop cleanly."""
         self.stop_event.set()
+        self._emit_state("off", "Stopped.")
 
     @property
     def is_running(self) -> bool:
@@ -606,53 +669,118 @@ class GeminiLiveSession:
     def start_background(self) -> threading.Thread:
         """Start the Gemini Live session on a daemon thread (safe for Qt UI)."""
         self.stop_event.clear()
+        self.connected = False
+        self.last_error = ""
+        self.resumption_handle = None
         self._thread = threading.Thread(target=self.run_blocking, daemon=True, name="GeminiLive")
         self._thread.start()
         return self._thread
 
     def run_blocking(self) -> None:
-        """Run the async WebSocket loop with automatic recovery on 1011/1006/1012/1013."""
+        """Run the async WebSocket loop with persistent, self-healing reconnection."""
         from ai.voice import set_live_audio_active
+
         set_live_audio_active(True)
         try:
             self._run_blocking_loop()
         finally:
             set_live_audio_active(False)
 
+    @staticmethod
+    def _classify_error(exc: Exception) -> tuple[Any, str, bool, bool]:
+        """Return (code, short message, recoverable, is_1011) for a connection failure."""
+        err_txt = str(exc)
+        code = getattr(exc, "code", None)
+        if code is None:
+            code = getattr(getattr(exc, "rcvd", None), "code", None)
+        low = err_txt.lower()
+        fatal_tokens = (
+            "api_key_invalid", "api key not valid", "permission_denied",
+            "permission denied", "invalid argument", "not found", "401", "403", "404",
+        )
+        if any(tok in low for tok in fatal_tokens) or code in (400, 401, 403, 404):
+            friendly = err_txt.replace("API_KEY_INVALID", "Invalid Gemini API key")
+            return code, friendly[:200], False, False
+        is_1011 = (code == 1011) or ("1011" in err_txt)
+        is_recoverable = (
+            isinstance(exc, GeminiLiveError)
+            and getattr(exc, "recoverable", True)
+        ) or is_1011 or code in (1006, 1012, 1013, 429) or any(
+            tok in low for tok in ("1006", "1012", "1013", "connectionreset", "timed out", "broken pipe", "eof")
+        )
+        return code, err_txt[:200], bool(is_recoverable), is_1011
+
     def _run_blocking_loop(self) -> None:
-        backoffs = (1.0, 2.0, 3.5, 5.0)
-        attempts = 0
+        """Supervise the Live WebSocket forever until the user stops or auth fails."""
+        backoff = 1.0
+        consecutive_failures = 0
         consecutive_1011 = 0
+        first_attempt = True
         while not self.stop_event.is_set():
+            self._emit_state(
+                "connecting" if first_attempt else "reconnecting",
+                f"Connecting to {normalize_model_name(self.model)}…",
+            )
             try:
                 asyncio.run(self.run())
-                break
+                reason = "Live session closed — reconnecting…"
             except Exception as exc:
-                err_txt = str(exc)
-                code = getattr(getattr(exc, "rcvd", None), "code", None)
-                is_1011 = (code == 1011) or ("1011" in err_txt)
-                is_recoverable = is_1011 or code in (1006, 1012, 1013) or any(
-                    tok in err_txt for tok in ("1006", "1012", "1013", "ConnectionReset", "timed out")
+                code, err_txt, recoverable, is_1011 = self._classify_error(exc)
+                self.last_error = err_txt
+                # Some Live models reject optional setup fields (compression/resumption).
+                # Retry once with a minimal, widely compatible setup instead of dying.
+                setup_rejected = any(
+                    tok in err_txt.lower()
+                    for tok in ("invalid argument", "unknown field", "not supported", "400")
                 )
-                if not is_recoverable or self.stop_event.is_set() or attempts >= len(backoffs):
+                if not recoverable and setup_rejected and not self._minimal_setup:
+                    self._minimal_setup = True
+                    self.resumption_handle = None
+                    recoverable = True
+                    self._status("Optional Live feature unsupported — retrying with compatible setup…")
+                if not recoverable or self.stop_event.is_set():
                     self._status(f"Error: {err_txt}")
-                    break
-                attempts += 1
+                    self._emit_state("error", err_txt)
+                    return
+                consecutive_failures += 1
                 if is_1011:
+                    # A stale resumption handle is the most common cause of repeated 1011s.
+                    self.resumption_handle = None
                     consecutive_1011 += 1
-                    # Drop stale resumption handle after repeated 1011 & switch fallback model once
                     if consecutive_1011 >= 2:
-                        self.resumption_handle = None
                         alt = FALLBACK_LIVE_MODEL if self.model != FALLBACK_LIVE_MODEL else DEFAULT_LIVE_MODEL
                         self._status(f"Server 1011 — switching to {alt} & reconnecting…")
                         self.model = alt
                         consecutive_1011 = 0
                     else:
-                        self._status(f"Server error 1011 — reconnecting in {backoffs[attempts - 1]:.1f}s ({attempts}/{len(backoffs)})…")
+                        self._status(f"Server 1011 — fresh session in {backoff:.1f}s…")
+                elif code == 429:
+                    backoff = max(backoff, 8.0)
+                    self._status("Rate limited — backing off before reconnect…")
                 else:
-                    self._status(f"Disconnected ({code or 'net'}) — reconnecting in {backoffs[attempts - 1]:.1f}s…")
-                if self.stop_event.wait(backoffs[attempts - 1]):
-                    break
+                    self._status(f"Disconnected ({code or 'net'}) — reconnecting in {backoff:.1f}s…")
+                reason = err_txt
+            else:
+                consecutive_failures = 0
+                consecutive_1011 = 0
+
+            # A connection that stayed healthy for several seconds earns a clean slate.
+            if self._connected_since and (time.monotonic() - self._connected_since) >= STABLE_CONNECTION_S:
+                backoff = 1.0
+                consecutive_failures = 0
+                consecutive_1011 = 0
+
+            first_attempt = False
+            self.reconnect_count += 1
+            if self.stop_event.is_set():
+                break
+            self._status(reason)
+            if self.stop_event.wait(backoff):
+                break
+            backoff = min(backoff * 1.6, 10.0)
+            if consecutive_failures >= 6:
+                backoff = 10.0
+        self._emit_state("off", "Stopped.")
 
     async def handle_server_message(
         self,
@@ -663,7 +791,18 @@ class GeminiLiveSession:
         """Process one JSON message from the Gemini Live server."""
         if isinstance(raw_message, bytes):
             raw_message = raw_message.decode("utf-8", errors="ignore")
-        payload = json.loads(raw_message)
+        try:
+            payload = json.loads(raw_message)
+        except Exception as exc:
+            self._status(f"Ignored malformed Live frame: {str(exc)[:80]}")
+            return
+        if not isinstance(payload, dict):
+            return
+        if payload.get("error"):
+            err = payload["error"]
+            code = err.get("code") if isinstance(err, dict) else None
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            raise GeminiLiveError(f"Live server error {code or ''}: {msg}".strip(), code=code)
 
         if "usageMetadata" in payload:
             self.last_usage = payload.get("usageMetadata")
@@ -678,7 +817,11 @@ class GeminiLiveSession:
             ids = (payload.get("toolCallCancellation") or {}).get("ids") or []
             self.cancelled_call_ids.extend(str(i) for i in ids)
         if "setupComplete" in payload:
-            self._status(f"Connected ({normalize_model_name(self.model)}) — speak anytime.")
+            self.connected = True
+            self._connected_since = time.monotonic()
+            label = f"Connected ({normalize_model_name(self.model)}) — speak anytime."
+            self._status(label)
+            self._emit_state("live", label)
             return
 
         if "toolCall" in payload:
@@ -716,16 +859,24 @@ class GeminiLiveSession:
                 if fn_id is not None:
                     entry["id"] = fn_id
                 responses.append(entry)
-            if did_visual_action and self.enable_vision:
-                await asyncio.sleep(0.28)
-                try:
-                    jpeg = await asyncio.to_thread(_capture_jpeg_frame)
-                    if jpeg:
-                        await self._ws_send_safe(ws, json.dumps(build_video_frame_message(jpeg, "image/jpeg")))
-                except Exception:
-                    pass
+            # Send tool responses immediately — the server expects them before new
+            # realtime input, otherwise it can terminate the session with 1011.
             if responses:
                 await self._ws_send_safe(ws, json.dumps(build_tool_response_message(responses)))
+            if did_visual_action and self.enable_vision:
+                await asyncio.sleep(0.28)
+                vision_lock = getattr(self, "_vision_lock", None)
+                try:
+                    if vision_lock is not None and vision_lock.locked():
+                        pass
+                    else:
+                        jpeg = await asyncio.to_thread(_capture_jpeg_frame)
+                        if jpeg:
+                            await self._ws_send_safe(ws, json.dumps(build_video_frame_message(jpeg, "image/jpeg")))
+                except GeminiLiveError:
+                    raise
+                except Exception:
+                    pass
             return
 
         sc = payload.get("serverContent") or {}
@@ -747,7 +898,13 @@ class GeminiLiveSession:
             mime = str(inline.get("mimeType") or "")
             data_b64 = inline.get("data")
             if data_b64 and mime.startswith("audio/pcm") and audio_out_queue is not None:
-                await audio_out_queue.put(base64.b64decode(data_b64))
+                pcm = base64.b64decode(data_b64)
+                if audio_out_queue.full():
+                    try:
+                        audio_out_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                await audio_out_queue.put(pcm)
 
         if sc.get("interrupted") and audio_out_queue is not None:
             while not audio_out_queue.empty():
@@ -762,8 +919,13 @@ class GeminiLiveSession:
 
         url = build_ws_url(self.api_key)
         loop = asyncio.get_running_loop()
-        audio_in_queue: asyncio.Queue[bytes] = asyncio.Queue()
-        audio_out_queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self._loop = loop
+        self.connected = False
+        self._connected_since = 0.0
+        audio_in_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
+        audio_out_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=AUDIO_OUT_QUEUE_SIZE)
+        text_queue: asyncio.Queue[str] = asyncio.Queue()
+        self._text_queue = text_queue
 
         sd = None
         in_stream = None
@@ -777,20 +939,43 @@ class GeminiLiveSession:
                 self._status("sounddevice not installed — running text/tool mode only.")
 
         self._status(f"Connecting to Gemini Live ({normalize_model_name(self.model)})…")
-        async with websockets.connect(url, max_size=None, ping_interval=20) as ws:
+        async with websockets.connect(
+            url,
+            max_size=None,
+            open_timeout=15,
+            close_timeout=2,
+            ping_interval=20,
+            ping_timeout=20,
+        ) as ws:
             setup_msg = build_setup_message(
                 model=self.model,
                 voice=self.voice,
                 system_instruction=build_system_instruction(self.enable_vision),
                 response_modalities=["AUDIO"] if sd is not None else ["TEXT"],
-                resumption_handle=self.resumption_handle,
+                resumption_handle=None if self._minimal_setup else self.resumption_handle,
             )
+            if self._minimal_setup:
+                setup_msg["setup"].pop("contextWindowCompression", None)
             await ws.send(json.dumps(setup_msg))
 
             if sd is not None:
                 def _on_mic(indata, frames, time_info, status):  # noqa: ARG001
-                    if not self.stop_event.is_set():
-                        loop.call_soon_threadsafe(audio_in_queue.put_nowait, bytes(indata))
+                    if self.stop_event.is_set() or status:
+                        return
+                    def _enqueue() -> None:
+                        if audio_in_queue.full():
+                            try:
+                                audio_in_queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                pass
+                        try:
+                            audio_in_queue.put_nowait(bytes(indata))
+                        except asyncio.QueueFull:
+                            pass
+                    try:
+                        loop.call_soon_threadsafe(_enqueue)
+                    except RuntimeError:
+                        pass
 
                 in_stream = sd.RawInputStream(
                     samplerate=INPUT_SAMPLE_RATE,
@@ -808,6 +993,7 @@ class GeminiLiveSession:
                 out_stream.start()
 
             self._ws_lock = asyncio.Lock()
+            self._vision_lock = asyncio.Lock()
             setup_ready = asyncio.Event()
             speaking_until = 0.0
 
@@ -842,12 +1028,27 @@ class GeminiLiveSession:
                         speaking_until = max(speaking_until, time.monotonic() + dur_s + 0.35)
                         await asyncio.to_thread(out_stream.write, pcm)
 
+            async def _send_text() -> None:
+                await setup_ready.wait()
+                with self._pending_lock:
+                    queued = list(self._pending_texts)
+                    self._pending_texts.clear()
+                for msg_text in queued:
+                    await self._ws_send_safe(ws, json.dumps(build_client_content_turn(msg_text)))
+                while not self.stop_event.is_set():
+                    try:
+                        msg_text = await asyncio.wait_for(text_queue.get(), timeout=0.25)
+                    except TimeoutError:
+                        continue
+                    await self._ws_send_safe(ws, json.dumps(build_client_content_turn(msg_text)))
+
             async def _send_vision() -> None:
                 await setup_ready.wait()
                 while not self.stop_event.is_set():
-                    jpeg = await asyncio.to_thread(_capture_jpeg_frame)
-                    if jpeg:
-                        await self._ws_send_safe(ws, json.dumps(build_video_frame_message(jpeg, "image/jpeg")))
+                    async with self._vision_lock:
+                        jpeg = await asyncio.to_thread(_capture_jpeg_frame)
+                        if jpeg and not self.stop_event.is_set():
+                            await self._ws_send_safe(ws, json.dumps(build_video_frame_message(jpeg, "image/jpeg")))
                     await asyncio.sleep(1.0)
 
             async def _receive() -> None:
@@ -857,13 +1058,18 @@ class GeminiLiveSession:
                     if not setup_ready.is_set():
                         try:
                             raw = msg.decode("utf-8", errors="ignore") if isinstance(msg, bytes) else msg
-                            if '"setupComplete"' in raw or "setupComplete" in raw:
+                            if "setupComplete" in raw:
                                 setup_ready.set()
                         except Exception:
                             pass
-                    await self.handle_server_message(msg, ws, audio_out_queue)
+                    try:
+                        await self.handle_server_message(msg, ws, audio_out_queue)
+                    except GeminiLiveError:
+                        raise
+                    except Exception as exc:
+                        self._status(f"Ignored Live message error: {str(exc)[:80]}")
 
-            tasks = [asyncio.create_task(_receive())]
+            tasks = [asyncio.create_task(_receive()), asyncio.create_task(_send_text())]
             if sd is not None:
                 tasks.append(asyncio.create_task(_send_audio()))
                 tasks.append(asyncio.create_task(_play_audio()))
@@ -894,4 +1100,9 @@ class GeminiLiveSession:
                         out_stream.close()
                     except Exception:
                         pass
-                self._status("Disconnected.")
+                self.connected = False
+                self._connected_since = 0.0
+                self._text_queue = None
+                self._loop = None
+                if self.stop_event.is_set():
+                    self._status("Disconnected.")
