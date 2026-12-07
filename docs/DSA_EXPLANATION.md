@@ -3,7 +3,7 @@
 This document explains the **manually implemented** Data Structures & Algorithms used by GhostHands.
 Each algorithm will include: purpose, where used, complexity, and tests.
 
-> Status: Phase 0 plan. Implementations land in Milestone 2 (Owner).
+> Status: COMPLETE — all 7 algorithms implemented from scratch and integrated into real agent flow.
 
 ## 1. Graph (Adjacency List) - `algorithms/graph.py`
 - **Purpose:** model task dependencies (task B depends on task A).
@@ -44,7 +44,7 @@ Each algorithm will include: purpose, where used, complexity, and tests.
 - **Note:** Not claimed as globally optimal for arbitrary desktop interfaces.
 - **Complexity:** depends on heuristic; worst-case exponential in bad cases, typical much less. Space O(V) for open/closed sets.
 
-## Test mapping (planned)
+## Test mapping
 - `tests/test_graph.py`
 - `tests/test_bfs.py`
 - `tests/test_dfs.py`
@@ -52,3 +52,17 @@ Each algorithm will include: purpose, where used, complexity, and tests.
 - `tests/test_state_machine.py`
 - `tests/test_action_stack.py`
 - `tests/test_astar.py`
+- `tests/test_planner.py` (Graph + Priority Queue + State Machine integration)
+- `tests/test_element_grounding.py` (BFS + A* integration)
+- `tests/test_accessibility.py` (DFS integration)
+
+## Integration map
+| Algorithm | Module | Real use in GhostHands |
+|-----------|--------|------------------------|
+| Graph | `agent/task_manager.py`, `agent/planner.py` | Task dependencies + topological execution order |
+| BFS | `perception/element_grounding.py` | Nearest matching UI element by level |
+| DFS | `perception/accessibility.py` | UI/control tree traversal |
+| Priority Queue | `agent/task_manager.py`, `agent/planner.py` | Ready-task prioritization |
+| State Machine | `agent/orchestrator.py`, `agent/planner.py` | Agent lifecycle transitions |
+| Action Stack | `agent/orchestrator.py`, `verification/recovery.py` | Action history / recovery undo |
+| A* | `perception/element_grounding.py` | Bounded least-cost navigation ranking |
