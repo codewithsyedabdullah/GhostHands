@@ -1,4 +1,8 @@
-﻿"""Tkinter application bootstrap for GhostHands."""
+﻿"""GhostHands Tkinter desktop application (Teammate 2: UI + Verification).
+
+Beautiful, eye-catching, user-friendly interface built with Tkinter.
+Pipeline: Observe -> Understand -> Plan -> Execute -> Verify -> Recover
+"""
 
 from __future__ import annotations
 
@@ -8,21 +12,21 @@ from tkinter import messagebox
 
 from config import CONFIG
 from interface.voice_input import is_voice_available, listen_once, speak
+from perception.screen_capture import capture_screenshot
 
 
 class GhostHandsApp(tk.Tk):
+    """Main GhostHands application window."""
+
     def __init__(self) -> None:
         super().__init__()
         self.title(f"{CONFIG.app_name}")
-        self.geometry("1220x760")
-        self.minsize(1020, 680)
+        self.geometry("1300x850")
+        self.minsize(1080, 720)
         self.configure(bg="#0b1220")
         self._listening = False
         self._running = False
         self._orchestrator = None
-        self._build_ui()
-
-    def _build_ui(self) -> None:
         self.colors = {
             "bg": "#0b1220",
             "panel": "#121b2f",
@@ -34,23 +38,30 @@ class GhostHandsApp(tk.Tk):
             "accent2": "#2dd4bf",
             "danger": "#ef4444",
             "warn": "#f59e0b",
+            "success": "#22c55e",
         }
+        self._build_ui()
+
+    def _build_ui(self) -> None:
         c = self.colors
 
         header = tk.Frame(self, bg=c["bg"], padx=24, pady=18)
         header.pack(fill="x")
         tk.Label(
-            header, text="GhostHands", bg=c["bg"], fg=c["text"], font=("Segoe UI", 28, "bold")
+            header, text="GHOSTHANDS", bg=c["bg"], fg=c["text"], font=("Segoe UI", 30, "bold")
         ).pack(anchor="w")
         tk.Label(
             header,
-            text="AI desktop agent for real Windows automation, with built-in voice control",
+            text="AI desktop agent for real Windows automation  |  Observe → Plan → Execute → Verify → Recover",
             bg=c["bg"],
             fg=c["muted"],
             font=("Segoe UI", 11),
         ).pack(anchor="w", pady=(4, 0))
 
-        shell = tk.Frame(self, bg=c["bg"], padx=20, pady=8)
+        accent_line = tk.Frame(self, bg=c["accent"], height=3)
+        accent_line.pack(fill="x", pady=(12, 0))
+
+        shell = tk.Frame(self, bg=c["bg"], padx=20, pady=10)
         shell.pack(fill="both", expand=True)
         shell.grid_columnconfigure(0, weight=3)
         shell.grid_columnconfigure(1, weight=2)
@@ -61,7 +72,8 @@ class GhostHandsApp(tk.Tk):
         right = tk.Frame(shell, bg=c["panel"], highlightbackground=c["border"], highlightthickness=1)
         right.grid(row=0, column=1, sticky="nsew")
 
-        self._section(left, "Command Center", "Type a task or use voice. GhostHands will validate actions before execution.")
+        # ---- Left: Command Center ----
+        self._section(left, "Command Center", "Type a task or use voice. GhostHands validates every action before execution.")
         input_wrap = tk.Frame(left, bg=c["panel"], padx=18, pady=6)
         input_wrap.pack(fill="x")
         self.task_input = tk.Text(
@@ -70,11 +82,14 @@ class GhostHandsApp(tk.Tk):
             wrap="word",
             bg=c["panel2"],
             fg=c["text"],
-            insertbackground=c["text"],
+            insertbackground=c["accent"],
             relief="flat",
             font=("Segoe UI", 11),
             padx=12,
             pady=12,
+            highlightthickness=1,
+            highlightbackground=c["border"],
+            highlightcolor=c["accent"],
         )
         self.task_input.pack(fill="x")
         self.task_input.insert(
@@ -82,14 +97,24 @@ class GhostHandsApp(tk.Tk):
             "Open Notepad, type 'Hello from GhostHands', save the file, and verify it.",
         )
 
-        controls = tk.Frame(left, bg=c["panel"], padx=18, pady=8)
+        tk.Label(
+            left,
+            text="Tip: click 'Speak Command' to talk — GhostHands listens and acts.",
+            bg=c["panel"],
+            fg=c["muted"],
+            font=("Segoe UI", 9),
+            anchor="w",
+        ).pack(anchor="w", padx=18, pady=(6, 0))
+
+        controls = tk.Frame(left, bg=c["panel"], padx=18, pady=10)
         controls.pack(fill="x")
         self._btn(controls, "Run Demo", self._on_run, c["accent"]).pack(side="left")
         self._btn(controls, "Speak Command", self._on_voice, c["accent2"], fg="#06231f").pack(side="left", padx=8)
         self._btn(controls, "Pause/Resume", self._on_pause, "#334155").pack(side="left")
         self._btn(controls, "Stop", self._on_stop, c["danger"]).pack(side="left", padx=8)
 
-        self._section(left, "Activity Log", "Real-time execution history and system messages.")
+        # ---- Left: Activity Log ----
+        self._section(left, "Activity Log", "Real-time execution history and system messages.", pad_top=18)
         log_wrap = tk.Frame(left, bg=c["panel"], padx=18, pady=(0, 18))
         log_wrap.pack(fill="both", expand=True)
         self.log = tk.Text(
@@ -105,6 +130,7 @@ class GhostHandsApp(tk.Tk):
         )
         self.log.pack(fill="both", expand=True)
 
+        # ---- Right: System Status ----
         self._section(right, "System Status", "Live agent state and safety controls.")
         status_box = tk.Frame(right, bg=c["panel"], padx=18, pady=6)
         status_box.pack(fill="x")
@@ -115,7 +141,7 @@ class GhostHandsApp(tk.Tk):
             textvariable=self.status_var,
             bg="#1f2a44",
             fg=c["accent2"],
-            font=("Segoe UI", 14, "bold"),
+            font=("Segoe UI", 16, "bold"),
             padx=14,
             pady=10,
         )
@@ -126,7 +152,7 @@ class GhostHandsApp(tk.Tk):
         for label, value in [
             ("Voice", "Enabled (Windows built-in, free)"),
             ("Mode", "Safe validated actions only"),
-            ("Pipeline", "Observe -> Plan -> Execute -> Verify"),
+            ("Pipeline", "Observe → Plan → Execute → Verify"),
             ("Platform", "Windows desktop automation"),
         ]:
             row = tk.Frame(info, bg=c["panel2"])
@@ -134,7 +160,47 @@ class GhostHandsApp(tk.Tk):
             tk.Label(row, text=label, bg=c["panel2"], fg=c["muted"], font=("Segoe UI", 10), width=10, anchor="w").pack(side="left")
             tk.Label(row, text=value, bg=c["panel2"], fg=c["text"], font=("Segoe UI", 10, "bold"), anchor="w").pack(side="left")
 
-        self._section(right, "Safety Guardrails", "The agent stays under your control.")
+        # ---- Right: DSA Engine status ----
+        dsa_box = tk.Frame(right, bg=c["panel2"], padx=14, pady=14)
+        dsa_box.pack(fill="x", padx=18, pady=(12, 0))
+        tk.Label(dsa_box, text="DSA Engine", bg=c["panel2"], fg=c["muted"], font=("Segoe UI", 10), width=10, anchor="w").pack(side="left")
+        dsa_values = [
+            ("Graph", "task deps + topo sort"),
+            ("Priority Queue", "ready-task ordering"),
+            ("State Machine", "lifecycle transitions"),
+            ("Action Stack", "history / recovery"),
+            ("BFS", "nearest UI element search"),
+            ("DFS", "UI hierarchy traversal"),
+            ("A*", "bounded navigation ranking"),
+        ]
+        dsa_text = "  |  ".join(f"{name}: {desc}" for name, desc in dsa_values)
+        tk.Label(dsa_box, text=dsa_text, bg=c["panel2"], fg=c["accent2"], font=("Segoe UI", 9, "bold"), anchor="w", justify="left").pack(side="left")
+
+        # ---- Right: Live Preview ----
+        self._section(right, "Live Preview", "Screenshot captured during automation runs.", pad_top=18)
+        preview_wrap = tk.Frame(right, bg=c["panel"], padx=18, pady=(0, 18))
+        preview_wrap.pack(fill="x")
+        self.preview_canvas = tk.Canvas(
+            preview_wrap,
+            width=200,
+            height=120,
+            bg=c["panel2"],
+            highlightbackground=c["border"],
+            highlightthickness=1,
+        )
+        self.preview_canvas.pack()
+        self.preview_label = tk.Label(
+            preview_wrap,
+            text="No screenshot captured yet",
+            bg=c["panel"],
+            fg=c["muted"],
+            font=("Segoe UI", 9),
+        )
+        self.preview_label.pack(pady=(6, 0))
+        self._btn(preview_wrap, "Capture Screen", self._on_capture_screen, c["panel2"], c["text"]).pack(pady=(8, 0))
+
+        # ---- Right: Safety Guardrails ----
+        self._section(right, "Safety Guardrails", "The agent stays under your control.", pad_top=12)
         safety = tk.Frame(right, bg=c["panel"], padx=18, pady=(0, 10))
         safety.pack(fill="x")
         for item in [
@@ -146,7 +212,8 @@ class GhostHandsApp(tk.Tk):
         ]:
             tk.Label(safety, text=f"• {item}", bg=c["panel"], fg=c["text"], font=("Segoe UI", 10), anchor="w", justify="left").pack(anchor="w", pady=3)
 
-        self._section(right, "Voice", "Use free Windows speech recognition and speech response.")
+        # ---- Right: Voice ----
+        self._section(right, "Voice", "Use free Windows speech recognition and speech response.", pad_top=12)
         voice_box = tk.Frame(right, bg=c["panel"], padx=18, pady=(0, 18))
         voice_box.pack(fill="x")
         self._btn(voice_box, "Speak Status", self._on_speak_status, "#334155").pack(side="left")
@@ -163,9 +230,9 @@ class GhostHandsApp(tk.Tk):
         self._log("Voice is enabled (free Windows speech recognition + TTS).")
         self._log("Tip: click 'Run Demo' for the Notepad end-to-end automation demo.")
 
-    def _section(self, parent: tk.Frame, title: str, subtitle: str) -> None:
+    def _section(self, parent: tk.Frame, title: str, subtitle: str, pad_top: int = 0) -> None:
         c = self.colors
-        wrap = tk.Frame(parent, bg=c["panel"], padx=18, pady=(18, 6))
+        wrap = tk.Frame(parent, bg=c["panel"], padx=18, pady=(pad_top, 6))
         wrap.pack(fill="x")
         tk.Label(wrap, text=title, bg=c["panel"], fg=c["text"], font=("Segoe UI", 14, "bold")).pack(anchor="w")
         tk.Label(wrap, text=subtitle, bg=c["panel"], fg=c["muted"], font=("Segoe UI", 10)).pack(anchor="w", pady=(2, 0))
@@ -186,12 +253,29 @@ class GhostHandsApp(tk.Tk):
             cursor="hand2",
         )
 
-    def _log(self, message: str) -> None:
-        self.log.insert("end", f"{message}\n")
+    def _log(self, message: str, level: str = "muted") -> None:
+        c = self.colors
+        tag = level
+        self.log.insert("end", f"{message}\n", tag)
+        self.log.tag_configure("success", foreground=c["success"])
+        self.log.tag_configure("muted", foreground=c["muted"])
+        self.log.tag_configure("error", foreground=c["danger"])
+        self.log.tag_configure("warn", foreground=c["warn"])
         self.log.see("end")
 
     def _set_status(self, value: str) -> None:
         self.status_var.set(value)
+        c = self.colors
+        color = c["accent2"]
+        if value in ("RUNNING", "LISTENING"):
+            color = c["accent"]
+        elif value == "COMPLETED":
+            color = c["success"]
+        elif value in ("FAILED", "STOPPED", "STOPPING"):
+            color = c["danger"]
+        elif value == "PAUSED":
+            color = c["warn"]
+        self.status_badge.configure(fg=color)
 
     def _on_run(self) -> None:
         if self._running:
@@ -306,11 +390,37 @@ class GhostHandsApp(tk.Tk):
             self._set_status("IDLE")
             self._log(f"Voice command recognized: {result.text}")
             threading.Thread(target=speak, args=("Command captured. Starting now.",), daemon=True).start()
-            # Auto-run after voice capture so users can speak and it executes.
             self.after(300, self._on_run)
         else:
             self._set_status("IDLE")
             self._log(f"Voice input: {result.message}")
+
+    def _on_capture_screen(self) -> None:
+        """Capture a screenshot and show it in the live preview panel."""
+
+        def worker() -> None:
+            try:
+                path = capture_screenshot("preview.png")
+                self.after(0, lambda: self._show_preview(path))
+            except Exception:  # noqa: BLE001
+                self.after(0, lambda: self._log("Screenshot failed.", "error"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_preview(self, path) -> None:
+        """Display a captured screenshot in the preview panel."""
+        try:
+            from PIL import Image, ImageTk  # type: ignore
+
+            img = Image.open(path)
+            img.thumbnail((200, 120))
+            photo = ImageTk.PhotoImage(img)
+            self.preview_canvas.create_image(100, 60, image=photo)
+            self.preview_canvas.image = photo
+            self.preview_label.config(text=f"Preview: {path.name}", fg=self.colors["success"])
+        except Exception:
+            self.preview_label.config(text=f"Saved: {path}", fg=self.colors["muted"])
+        self._log(f"Screenshot captured: {path}", "success")
 
 
 def run_app() -> None:
