@@ -15,11 +15,11 @@ Read it before opening your first branch.
 > - **Owner does AI and DSA** (and any owner-assigned integration work).
 > - **Teammate 2 does NOT do DSA implementation.**
 > - Remaining non-AI/non-DSA work is split between **Teammate 2 and Teammate 3**.
-> - The coding agent may implement code to assist, but ownership/milestones remain assigned this way for academic team tracking.
+> - The coding agent may implement code to assist, but ownership/milestones remain assigned this way for team tracking.
 
 ## How to work
 
-1. **Never push to `main` directly.** Work on `feature/<name>` or `milestone/<name>` branch, open PR to `develop`.
+1. **Never push to `main` directly.** Work on `feature/<name>` or `milestone/<name>` branch, open PR to `main`.
 2. **One milestone/feature per PR.** Keep PRs small and reviewable.
 3. **Write tests.** Every new module needs tests where practical. Run `python -m pytest tests/ -v` before pushing.
 4. **Mock desktop interactions in unit tests.** Tests must not control the real desktop.

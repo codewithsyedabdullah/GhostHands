@@ -1,7 +1,7 @@
 # GhostHands - Development Roadmap
 
 Nobody pushes to `main` directly - work on a `feature/<name>` or `milestone/<name>` branch
-and open a PR into `develop` (stable releases merge `develop` -> `main`).
+and open a PR into `main`.
 
 ## MILESTONE 0 - Research & Architecture  ✅ COMPLETE (Phase 0)
 - [x] Inspect reference repositories (UFO, Agent S, WindowsAgent, PyAutoGUI, PyWinAuto)
@@ -12,7 +12,7 @@ and open a PR into `develop` (stable releases merge `develop` -> `main`).
 - [x] Create project scaffold, docs, TODO, team assignment, CI skeleton
 - [x] Prepare GitHub setup plan (owner account now; teammate tokens later)
 
-## MILESTONE 1 - Desktop Automation Foundation (First Working Demo)  ⬜ IN PROGRESS
+## MILESTONE 1 - Desktop Automation Foundation (First Working Demo)  ✅ COMPLETE
 **Goal:** prove GhostHands can genuinely control Windows.
 
 - [ ] `perception/screen_capture.py` - MSS screenshot capture

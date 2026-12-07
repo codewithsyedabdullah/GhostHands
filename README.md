@@ -27,14 +27,14 @@ It is **not** a chatbot that tells you what to do - it performs the actions on y
 ## Features (planned / in progress)
 
 - [x] Project architecture & team work assignment (Phase 0)
-- [ ] Phase 1 demo: open Notepad, type text, save file, verify content, show action history
+- [x] Phase 1 demo: open Notepad, type text, save file, verify content, show action history
 - [ ] Manual DSA engine (Graph, BFS, DFS, Priority Queue/Heap, FSM, Stack, A*) used in real agent flow
 - [ ] AI planner (LLM provider abstraction, structured JSON actions, validated execution)
 - [ ] Accessibility + OCR + visual grounding
 - [ ] Verification & recovery
 - [ ] Tkinter desktop dashboard (preview, logs, controls, settings)
 - [x] Voice input/output (free Windows speech recognition + TTS)
-- [ ] Safety controls: pause/resume/stop, confirmations, limits, no arbitrary code execution
+- [x] Safety controls: pause/resume/stop, confirmations, limits, no arbitrary code execution
 
 ## Technology
 

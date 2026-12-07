@@ -2,10 +2,10 @@
 
 ## Team workflow
 
-- Default branches: `main` (stable), `develop` (integration).
+- Default branch: `main` (stable).
 - Never push directly to `main`.
-- Create a feature branch from `develop`: `feature/<name>` or `milestone/<name>`.
-- Open a Pull Request to `develop`. Merge `develop` -> `main` only for stable milestones/releases.
+- Create a feature branch from `main`: `feature/<name>` or `milestone/<name>`.
+- Open a Pull Request to `main`. Merge feature -> main only for stable milestones/releases.
 
 ## Branch names
 
@@ -17,6 +17,7 @@
 - `feature/ui`
 - `feature/testing`
 - `milestone/m1-notepad-demo`
+- `milestone/m2-dsa-engine`
 
 ## Commit convention
 
