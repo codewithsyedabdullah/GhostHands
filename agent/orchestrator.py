@@ -1,4 +1,7 @@
-﻿"""Minimal orchestrator for Phase 1 demo flow."""
+﻿"""Orchestrator for GhostHands (Teammate A).
+
+Pipeline: Observe -> Plan -> Execute -> Verify -> Recover
+"""
 
 from __future__ import annotations
 
@@ -6,11 +9,19 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-from agent.action_schema import Action
+from agent.action_schema import Action, ActionPlan
+from agent.llm_provider import build_provider
+from agent.memory import RunMemory, StepResult
+from agent.planner import TaskPlanner, plan_from_instruction
+from agent.task_manager import Task, TaskManager
+from algorithms.action_stack import ActionRecord, ActionStack
+from algorithms.state_machine import AGENT_STATES, AGENT_TRANSITIONS, StateMachine
 from config import RUNS_DIR, ensure_runtime_dirs
 from execution.action_executor import ActionExecutor
 from storage.history import ActionHistory
+from verification.recovery import RecoveryPolicy
 from verification.verifier import verify_file_contains
 
 
@@ -22,9 +33,16 @@ class DemoResult:
 
 
 class GhostHandsOrchestrator:
-    def __init__(self) -> None:
+    def __init__(self, provider_name: str | None = None) -> None:
         self.executor = ActionExecutor()
         self.history = ActionHistory()
+        self.action_stack = ActionStack()
+        self.task_manager = TaskManager()
+        self.planner = TaskPlanner()
+        self.memory = RunMemory()
+        self.fsm = StateMachine(set(AGENT_STATES), dict(AGENT_TRANSITIONS), "IDLE")
+        self.recovery = RecoveryPolicy()
+        self.provider = build_provider(provider_name)
         self._stop_requested = False
         self._paused = False
 
@@ -32,22 +50,185 @@ class GhostHandsOrchestrator:
         self._stop_requested = True
 
     def pause(self) -> None:
-        self._paused = True
+        if self.fsm.can_transition("PAUSED"):
+            self.fsm.transition("PAUSED")
+            self._paused = True
 
     def resume(self) -> None:
         self._paused = False
+        if self.fsm.current == "PAUSED":
+            self.fsm.transition("EXECUTING")
 
     def _wait_if_paused(self) -> bool:
         while self._paused and not self._stop_requested:
             time.sleep(0.2)
         return self._stop_requested
 
+    def plan_instruction(self, instruction: str) -> ActionPlan | None:
+        if not self.fsm.can_transition("PLANNING"):
+            return None
+        self.fsm.transition("PLANNING")
+        self.memory.goal = instruction
+
+        plan: ActionPlan | None = None
+        try:
+            plan = self.provider.plan(instruction)
+            if plan is None:
+                plan = plan_from_instruction(instruction)
+            if plan is not None:
+                self.memory.plan = plan
+                for idx, action in enumerate(plan.actions):
+                    task_id = f"t{idx}"
+                    deps = [f"t{idx - 1}"] if idx > 0 else []
+                    self.task_manager.add_task(
+                        Task(
+                            id=task_id,
+                            description=action.type,
+                            dependencies=deps,
+                            priority=float(idx),
+                        )
+                    )
+                self.fsm.transition("OBSERVING")
+            else:
+                self.fsm.transition("IDLE")
+        except Exception:
+            self.fsm.transition("FAILED")
+            raise
+        return plan
+
+    def execute_next(self) -> StepResult | None:
+        if not self.fsm.can_transition("EXECUTING"):
+            return None
+        self.fsm.transition("EXECUTING")
+
+        task = self.task_manager.next_ready_task()
+        if task is None:
+            self.fsm.transition("IDLE")
+            return None
+
+        action: Action | None = None
+        if self.memory.plan is not None:
+            index = int(task.id[1:]) if task.id.startswith("t") else None
+            if index is not None and index < len(self.memory.plan.actions):
+                action = self.memory.plan.actions[index]
+
+        if action is None:
+            self.task_manager.mark_completed(task.id)
+            self.fsm.transition("IDLE")
+            return None
+
+        result = self.executor.execute(action)
+        ok = result.ok
+        step = StepResult(
+            task_id=task.id,
+            action=action,
+            ok=ok,
+            message=result.message,
+            evidence=getattr(result, "evidence", {}),
+        )
+        self.memory.add_result(
+            task.id, action, ok, result.message, **getattr(result, "evidence", {})
+        )
+
+        self.history.add(action.type, "success" if ok else "failed", result.message, action_id=action.id)
+        self.action_stack.push(
+            ActionRecord(
+                action_id=action.id,
+                action_type=action.type,
+                status="success" if ok else "failed",
+                message=result.message,
+            )
+        )
+
+        if ok:
+            self.task_manager.mark_completed(task.id)
+            self.fsm.transition("VERIFYING")
+        else:
+            self._handle_failure(task, action, result)
+            self.fsm.transition("IDLE")
+
+        return step
+
+    def _handle_failure(self, task: Task, action: Action, result: Any) -> None:
+        attempt = self.task_manager.failed_count() + 1
+        decision = self.recovery.decide(
+            action_type=action.type,
+            attempt=attempt,
+            risk_level=action.risk_level,
+            requires_confirmation=action.requires_confirmation,
+            destructive=action.risk_level == "high",
+        )
+        self.history.add(
+            "recovery",
+            decision,
+            f"Task {task.id} failed ({result.message}); decision: {decision}",
+            action_id=action.id,
+        )
+        if decision == "retry" and attempt <= action.max_retries:
+            self.recovery.record_failure(task.id, action.type, result.message)
+            self.task_manager.tasks()[task.id].status = "pending"
+        elif action.risk_level == "high" or action.requires_confirmation:
+            self.history.add(
+                "safety",
+                "ask_user",
+                f"Destructive/confirmation action {action.type} failed",
+                action_id=action.id,
+            )
+        self.task_manager.mark_failed(task.id)
+
+    def verify_last(self) -> bool:
+        last = self.memory.last_result()
+        if last is None or not self.fsm.can_transition("VERIFYING"):
+            return False
+        self.fsm.transition("VERIFYING")
+
+        ok = last.ok
+        if last.action.type == "type_text":
+            text = last.action.params.get("text", "")
+            out_path = RUNS_DIR / "ghosthands_demo.txt"
+            verification = verify_file_contains(out_path, text)
+            ok = verification.ok
+            self.history.add(
+                "verify_file",
+                "success" if ok else "failed",
+                verification.message,
+                path=str(out_path),
+            )
+
+        self.history.add(
+            "verify", "success" if ok else "failed", f"Last step {last.task_id}", action_id=last.action.id
+        )
+        if ok:
+            self.fsm.transition("COMPLETED")
+        else:
+            self.fsm.transition("FAILED")
+        return ok
+
+    def recover(self) -> bool:
+        if not self.fsm.can_transition("RECOVERING"):
+            return False
+        self.fsm.transition("RECOVERING")
+
+        recovered = False
+        if not self.action_stack.is_empty():
+            record = self.action_stack.peek()
+            inverse = self.recovery.inverse_action_for(record)
+            self.history.add(
+                "recover", "attempted", f"Inspecting {record.action_type}; inverse: {inverse}"
+            )
+            recovered = True
+
+        if recovered:
+            self.fsm.transition("OBSERVING")
+        else:
+            self.fsm.transition("IDLE")
+        return recovered
+
     def run_notepad_demo(
         self,
         text: str = "Hello from GhostHands",
         on_step: Callable[[str], None] | None = None,
     ) -> DemoResult:
-        """Phase 1 demo: open Notepad, type, save, verify."""
         self._stop_requested = False
         self._paused = False
         ensure_runtime_dirs()
@@ -58,84 +239,38 @@ class GhostHandsOrchestrator:
             except Exception:
                 pass
 
-        steps = [
-            Action(id="s1", type="launch_app", target={"name": "notepad.exe"}, params={}),
-            Action(id="s2", type="wait", target={}, params={"seconds": 1.8}),
-            Action(id="s3", type="focus_window", target={"title": "Notepad"}, params={}, timeout_s=10),
-            Action(id="s4", type="wait", target={}, params={"seconds": 0.4}),
-            # Ensure a fresh document (avoids typing into an existing/recovered file)
-            Action(id="s5", type="hotkey", target={}, params={"keys": ["ctrl", "n"]}),
-            Action(id="s6", type="wait", target={}, params={"seconds": 0.8}),
-            Action(id="s7", type="type_text", target={}, params={"text": text, "interval": 0.02}),
-            Action(id="s8", type="wait", target={}, params={"seconds": 0.3}),
-            # Open Save As dialog (works for new untitled docs in classic/Win11 Notepad)
-            Action(id="s9", type="hotkey", target={}, params={"keys": ["ctrl", "s"]}),
-            Action(id="s10", type="wait", target={}, params={"seconds": 1.5}),
-            # Select existing filename text then type full path
-            Action(id="s11", type="hotkey", target={}, params={"keys": ["ctrl", "a"]}),
-            Action(id="s12", type="type_text", target={}, params={"text": str(out_path), "interval": 0.01}),
-            Action(id="s13", type="wait", target={}, params={"seconds": 0.3}),
-            Action(id="s14", type="hotkey", target={}, params={"keys": ["enter"]}),
-            Action(id="s15", type="wait", target={}, params={"seconds": 0.8}),
-            # If overwrite confirmation appears, confirm (safe because we target our own demo file)
-            Action(id="s16", type="hotkey", target={}, params={"keys": ["alt", "y"]}),
-            Action(id="s17", type="wait", target={}, params={"seconds": 1.2}),
-        ]
+        plan = self.plan_instruction(f"Open Notepad, type '{text}', save the file, and verify it.")
+        if plan is None:
+            return DemoResult(ok=False, message="Could not plan the requested task.", output_path=out_path)
 
-        for action in steps:
+        max_steps = 50
+        steps_run = 0
+        while steps_run < max_steps:
             if self._stop_requested or self._wait_if_paused():
-                self.history.add(action.type, "stopped", "Stop requested by user", action_id=action.id)
+                self.history.add("orchestrator", "stopped", "Stop requested by user")
                 if on_step:
-                    on_step(f"Stopped at {action.id}")
+                    on_step("Stopped by user")
                 return DemoResult(ok=False, message="Stopped by user", output_path=out_path)
 
+            step = self.execute_next()
+            steps_run += 1
+            if step is None:
+                break
             if on_step:
-                on_step(f"Running {action.id}: {action.type}")
-            result = self.executor.execute(action)
-            self.history.add(
-                action.type,
-                "success" if result.ok else "failed",
-                result.message,
-                action_id=action.id,
-            )
-            if not result.ok:
-                # Focus may fail on some systems but Notepad can still be foreground.
-                if action.type == "focus_window":
-                    if on_step:
-                        on_step("Focus window failed, continuing")
-                    continue
-                return DemoResult(ok=False, message=f"Step {action.id} failed: {result.message}", output_path=out_path)
+                on_step(f"{step.task_id}: {step.action.type} -> {'ok' if step.ok else 'failed'}")
+            if not step.ok:
+                self.recover()
+                return DemoResult(
+                    ok=False, message=f"Step {step.task_id} failed: {step.message}", output_path=out_path
+                )
 
-        # Fallback for environments where first save flow behaved differently.
-        if not out_path.exists():
-            if on_step:
-                on_step("Fallback: retrying Save As flow")
-            fallback = [
-                Action(id="f1", type="hotkey", target={}, params={"keys": ["ctrl", "shift", "s"]}),
-                Action(id="f2", type="wait", target={}, params={"seconds": 1.2}),
-                Action(id="f3", type="hotkey", target={}, params={"keys": ["ctrl", "a"]}),
-                Action(id="f4", type="type_text", target={}, params={"text": str(out_path), "interval": 0.01}),
-                Action(id="f5", type="hotkey", target={}, params={"keys": ["enter"]}),
-                Action(id="f6", type="wait", target={}, params={"seconds": 0.8}),
-                Action(id="f7", type="hotkey", target={}, params={"keys": ["alt", "y"]}),
-                Action(id="f8", type="wait", target={}, params={"seconds": 1.0}),
-            ]
-            for action in fallback:
-                if self._stop_requested:
-                    return DemoResult(ok=False, message="Stopped by user", output_path=out_path)
-                result = self.executor.execute(action)
-                self.history.add(action.type, "success" if result.ok else "failed", result.message, action_id=action.id)
+        self.verify_last()
+        ok = self.memory.summary()["failures"] == 0
 
-        verification = verify_file_contains(out_path, text)
-        self.history.add("verify_file", "success" if verification.ok else "failed", verification.message, path=str(out_path))
-
-        # Cleanup: close Notepad. If save prompt appears due to timing, do not overwrite unexpectedly.
-        close = self.executor.execute(Action(id="s18", type="hotkey", target={}, params={"keys": ["alt", "f4"]}))
-        self.history.add("hotkey", "success" if close.ok else "failed", "Requested Notepad close", action_id="s18")
+        self.executor.execute(Action(id="cleanup", type="hotkey", target={}, params={"keys": ["alt", "f4"]}))
         time.sleep(0.5)
-        # If "Do you want to save changes" prompt appears, choose Don't Save (Alt+N) for classic dialogs;
-        # on Win11 this may vary, but file is already verified.
-        self.executor.execute(Action(id="s19", type="hotkey", target={}, params={"keys": ["alt", "n"]}))
-        self.history.add("hotkey", "success", "Dismissed save prompt if present", action_id="s19")
+        self.executor.execute(Action(id="cleanup2", type="hotkey", target={}, params={"keys": ["alt", "n"]}))
 
-        return DemoResult(ok=verification.ok, message=verification.message, output_path=out_path)
+        return DemoResult(
+            ok=ok, message="Demo completed successfully." if ok else "Demo completed with failures.", output_path=out_path
+        )

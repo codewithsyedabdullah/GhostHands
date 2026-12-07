@@ -10,7 +10,7 @@ def test_notepad_demo_stops_when_requested(monkeypatch, tmp_path):
         class R:
             ok = True
             message = "ok"
-        if action.id == "s2":
+        if action.id == "a3":
             orch.request_stop()
         return R()
 
