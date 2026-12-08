@@ -24,6 +24,8 @@ class RunMemory:
     plan: ActionPlan | None = None
     results: list[StepResult] = field(default_factory=list)
     variables: dict[str, Any] = field(default_factory=dict)
+    observations: list[dict] = field(default_factory=list)
+    trace: list[dict] = field(default_factory=list)
 
     def add_result(self, task_id: str, action: Action, ok: bool, message: str, **evidence: Any) -> None:
         self.results.append(
@@ -46,4 +48,5 @@ class RunMemory:
             "results_count": len(self.results),
             "successes": sum(1 for r in self.results if r.ok),
             "failures": sum(1 for r in self.results if not r.ok),
+            "trace_steps": len(self.trace),
         }

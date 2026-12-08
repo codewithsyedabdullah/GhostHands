@@ -7,11 +7,11 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from agent.action_schema import Action, ActionPlan
+from agent.action_schema import Action, ActionPlan, validate_action
 from agent.llm_provider import build_provider
 from agent.memory import RunMemory, StepResult
 from agent.planner import DEFAULT_SAVE_NAME, build_notepad_plan
@@ -32,6 +32,16 @@ class DemoResult:
     message: str
     output_path: Path | None = None
     reply: str = ""
+
+
+@dataclass
+class AutonomousResult:
+    ok: bool
+    message: str
+    steps: int
+    done: bool
+    reply: str = ""
+    trace: list[dict] = field(default_factory=list)
 
 
 class GhostHandsOrchestrator:
@@ -286,6 +296,196 @@ class GhostHandsOrchestrator:
         self.fsm.transition("OBSERVING" if recovered else "IDLE")
         return recovered
 
+
+    # -------------------------------------------------------------- autonomy
+    def observe(self) -> dict:
+        """Snapshot the current desktop: screenshot, OCR text, open windows, last result."""
+        observation: dict[str, Any] = {
+            "step": len(self.memory.results),
+            "windows": [],
+            "ocr_text": "",
+            "screenshot": "",
+            "last_result": None,
+        }
+        try:
+            from perception.window_detector import get_top_windows
+            wins = get_top_windows() or []
+            observation["windows"] = [
+                {"title": w.title, "class": w.class_name, "active": w.is_active}
+                for w in wins[:25]
+            ]
+        except Exception:
+            pass
+        try:
+            from perception.ocr import capture_screenshot, extract_text
+            shot = capture_screenshot(f"obs_{len(self.memory.results)}.png")
+            observation["screenshot"] = str(shot)
+            ocr = extract_text(shot)
+            observation["ocr_text"] = ocr.text[:2000]
+        except Exception:
+            pass
+        last = self.memory.last_result()
+        if last is not None:
+            observation["last_result"] = {
+                "task_id": last.task_id,
+                "action": last.action.type,
+                "ok": last.ok,
+                "message": last.message,
+            }
+        return observation
+
+    def run_autonomous(
+        self,
+        instruction: str,
+        on_step: Callable[[str], None] | None = None,
+        on_plan: Callable[[ActionPlan | None, str], None] | None = None,
+        on_progress: Callable[[int, int, Action, str], None] | None = None,
+        confirm: Callable[[Action], bool] | None = None,
+        max_steps: int | None = None,
+    ) -> AutonomousResult:
+        """Fully autonomous ReAct loop: Observe -> Think(decide) -> Act -> Observe ...
+
+        One LLM call per step decides the next single action based on the live
+        desktop observation, so the agent can adapt mid-task (retry, re-search,
+        switch apps) instead of following a rigid pre-planned script.
+        """
+        self._begin_run()
+        self.memory.goal = instruction
+        limit = max_steps if max_steps is not None else CONFIG.safety.max_actions
+        if on_plan:
+            on_plan(None, "autonomous")
+
+        self.fsm.transition("OBSERVING")
+        steps = 0
+        while steps < limit:
+            if self._stop_requested or self._wait_if_paused():
+                self.history.add("orchestrator", "stopped", "Stop requested by user")
+                self.fsm.reset("STOPPED")
+                if on_step:
+                    on_step("Stopped by user")
+                return AutonomousResult(False, "Stopped by user", steps, False, "", self.memory.trace)
+
+            # ---- Observe
+            self.fsm.transition("OBSERVING")
+            observation = self.observe()
+
+            # ---- Think (decide next single action)
+            self.fsm.transition("THINKING")
+            decision = self.provider.decide_next(
+                instruction, observation, self.memory.trace, max_actions=limit
+            )
+            if decision is None:
+                decision = {
+                    "done": True,
+                    "thought": "No provider available to decide.",
+                    "action": None,
+                    "reply": "I could not decide the next step (no LLM configured).",
+                }
+            done = bool(decision.get("done"))
+            thought = str(decision.get("thought", ""))
+            reply = str(decision.get("reply", ""))
+            action_payload = decision.get("action")
+
+            if done:
+                self.history.add("autonomous", "completed", reply or "Goal achieved.", thought=thought)
+                self.fsm.transition("COMPLETED")
+                return AutonomousResult(True, reply or "Goal completed.", steps, True, reply, self.memory.trace)
+
+            # ---- Act
+            if action_payload is None:
+                # Stuck: capture once more then report inability.
+                self.history.add("autonomous", "stuck", "No action returned by planner.")
+                self.fsm.transition("FAILED")
+                return AutonomousResult(False, "Agent could not determine next action.", steps, False, reply, self.memory.trace)
+
+            try:
+                action = action_payload if isinstance(action_payload, Action) else validate_action(action_payload)
+            except Exception as exc:
+                self.history.add("autonomous", "invalid_action", f"Invalid action: {exc}")
+                self.fsm.transition("OBSERVING")
+                steps += 1
+                if on_step:
+                    on_step(f"step {steps}: invalid action skipped")
+                continue
+
+            # safety confirmation for risky actions
+            risky = action.risk_level == "high" or action.requires_confirmation
+            if risky and confirm is not None and not confirm(action):
+                self.history.add("safety", "cancelled", f"User declined {action.type}")
+                self.fsm.reset("IDLE")
+                return AutonomousResult(False, "Cancelled: action not approved.", steps, False, reply, self.memory.trace)
+
+            self.fsm.transition("ACTING")
+            result = self.executor.execute(action)
+            ok = bool(result.ok)
+            evidence = getattr(result, "evidence", {}) or {}
+            self.memory.add_result(action.id if hasattr(action, "id") else f"s{steps}", action, ok, result.message, **evidence)
+            self.history.add(action.type, "success" if ok else "failed", result.message, action_id=getattr(action, "id", f"s{steps}"))
+            self.action_stack.push(
+                ActionRecord(
+                    action_id=getattr(action, "id", f"s{steps}"),
+                    action_type=action.type,
+                    status="success" if ok else "failed",
+                    message=result.message,
+                )
+            )
+
+            trace_entry = {
+                "step": steps + 1,
+                "thought": thought,
+                "action": action.model_dump(),
+                "ok": ok,
+                "message": result.message,
+                "observation": observation,
+            }
+            self.memory.trace.append(trace_entry)
+
+            steps += 1
+            status = "ok" if ok else "failed"
+            if on_step:
+                on_step(f"step {steps}: {action.type} -> {status} ({result.message})")
+            if on_progress:
+                on_progress(steps, limit, action, status)
+
+            if ok:
+                self.fsm.transition("VERIFYING")
+                # small verification: if this was the last meaningful action, consider done handled by LLM next turn
+                continue
+            else:
+                # recovery: retry once cheaply then keep looping so LLM can adapt
+                self.fsm.transition("RECOVERING")
+                retry_ok = self._handle_autonomous_failure(action, result)
+                self.fsm.transition("OBSERVING")
+                if not retry_ok:
+                    # still loop; the LLM decides what to do next based on new observation
+                    continue
+
+        self.history.add("safety", "limit", f"Autonomous action limit reached ({limit})")
+        self.fsm.reset("FAILED")
+        return AutonomousResult(False, f"Autonomous limit reached ({limit} steps).", steps, False, reply, self.memory.trace)
+
+    def _handle_autonomous_failure(self, action: Action, result: Any) -> bool:
+        """Record failure and retry once if cheap; return True if retried."""
+        record = self.recovery.record_failure(getattr(action, "id", "s"), action.type, result.message)
+        decision = self.recovery.decide(
+            action_type=action.type,
+            attempt=record.attempts,
+            risk_level=action.risk_level,
+            requires_confirmation=action.requires_confirmation,
+            destructive=action.risk_level == "high",
+        )
+        if decision == "retry" and record.attempts <= action.max_retries:
+            delay = self.recovery.backoff_seconds(record.attempts)
+            if delay > 0:
+                time.sleep(delay)
+            retry_result = self.executor.execute(action)
+            ok = bool(retry_result.ok)
+            self.memory.add_result(getattr(action, "id", "s"), action, ok, retry_result.message)
+            self.history.add(action.type, "success" if ok else "failed", f"retry: {retry_result.message}", action_id=getattr(action, "id", "s"))
+            return ok
+        return False
+
+    # ------------------------------------------------------------------ runs
     # ------------------------------------------------------------------ runs
     def run_notepad_demo(
         self,
