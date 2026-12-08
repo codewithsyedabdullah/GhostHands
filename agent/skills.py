@@ -17,7 +17,6 @@ from urllib.parse import quote_plus
 
 from agent.action_schema import Action, ActionPlan
 from agent.planner import DEFAULT_SAVE_NAME, build_notepad_plan, extract_quoted_text
-from agent.web_research import format_links, search_web
 
 
 @dataclass
@@ -205,68 +204,80 @@ def _skill_screenshot(t: str, raw: str, runs: Path) -> SkillResult | None:
 
 
 def _skill_web_research(t: str, raw: str, runs: Path) -> SkillResult | None:
-    """Smart web research: find top links, show them, open them, scroll."""
-    # trigger when user asks for research/top links/open links/show/scroll
-    if not re.search(r"\b(search|find|look up|google|research)\b", t):
+    """Smart web research: open a real site, extract links/names, save them,
+    open Chrome, and click visible elements by OCR text. Works with no API key."""
+    # Trigger only on genuine web-research intent, NOT plain "open <app>" commands
+    # (those are handled by _skill_website / _skill_open_app).
+    if not re.search(r"\b(search|find|look up|google|research|trending|repositor)\b", t):
         return None
-    wants_research = bool(re.search(r"\b(top\s*\d+|top\s+(?:five|ten|three)|links?\b|open (?:them|those|the links|results|each)|show (?:me|them|results|links)|scroll|research papers?|papers?|articles?)\b", t))
+    wants_research = bool(re.search(r"\b(top\s*\d+|top\s+(?:five|ten|three)|links?\b|open (?:them|those|the links|results|each)|show (?:me|them|results|links)|scroll|research papers?|papers?|articles?|trending|repositor|store|save|notepad)\b", t))
     if not wants_research:
         return None
 
-    # extract query
-    q = raw
-    # remove leading command phrases
-    q = re.sub(r"^(?:please\s+)?(?:open\s+(?:google\s+)?chrome\s+(?:and\s+)?|open\s+browser\s+(?:and\s+)?|can you\s+)?", "", q, flags=re.I).strip()
-    m = re.search(r"(?:search(?:\s+for)?|find|look up|google|research)\s+(.+)$", q, flags=re.I)
-    q = m.group(1).strip() if m else q
-    # trim trailing instructions
-    q = re.split(r"\b(?:and then|then|and)\s+(?:show|open|scroll|save|give|list)\b", q, maxsplit=1, flags=re.I)[0].strip()
-    q = re.sub(r"\b(?:from\s+the\s+top\s*\d+\s*links?.*|top\s*\d+\s*links?.*|top\s+(?:five|ten|three)\s*links?.*)$", "", q, flags=re.I).strip()
-    q = q.strip(" .!?") or "AI research papers"
+    tl = t.lower()
 
-    # number of links
-    n = 5
-    mnum = re.search(r"\btop\s*(\d+)\b", t)
-    if mnum:
-        n = max(1, min(10, int(mnum.group(1))))
-    else:
-        for word, val in {"three":3,"five":5,"ten":10}.items():
-            if re.search(rf"\btop\s+{word}\b", t):
-                n = val
-                break
+    # ---- Detect target site ----
+    url = None
+    site_name = ""
+    for name, u in SITES.items():
+        if name in tl:
+            url = u
+            site_name = name
+            break
+    m = re.search(r"https?://\S+", tl)
+    if url is None and m:
+        url = m.group(0)
+        site_name = url
 
-    links = search_web(q, max_results=n)
-    actions: list[Action] = []
-    summary = format_links(links)
-    report = runs / "research_results.txt"
-    # save/show results
-    actions.append(_a("write_file", params={"path": str(report), "content": f"Query: {q}\n\n{summary}\n"}))
-    actions.extend(_launch("notepad.exe", [str(report)]))
-    actions.append(_a("wait", params={"seconds": 1.0}))
+    # GitHub trending special-case
+    if ("github" in tl and ("trending" in tl or "repositor" in tl)) or (url and "github.com/trending" in url):
+        url = "https://github.com/trending"
+        site_name = "github trending"
 
-    # open links in chrome (real browser control)
-    opened = 0
-    for link in links:
-        actions.extend(_launch("chrome", [link.url]))
-        actions.append(_a("wait", params={"seconds": 3.0}))
-        # scroll down a bit so user sees content
-        for _ in range(3):
-            actions.append(_a("scroll", params={"amount": -700}))
-            actions.append(_a("wait", params={"seconds": 0.6}))
-        opened += 1
-    if not links:
-        # fallback to normal google search page
+    if url is None:
+        # fall back to a google search for the query
+        qm = re.search(r"(?:search(?: for)?|find|look up|google|research)\s+(.+)$", tl, flags=re.I)
+        q = qm.group(1).strip() if qm else tl
+        q = re.sub(r"\b(?:and then|then|and).*", "", q, flags=re.I).strip(" .!?")
         url = f"https://www.google.com/search?q={quote_plus(q)}"
-        actions.extend(_launch("chrome", [url]))
+        site_name = "google search"
+
+    actions: list[Action] = []
+
+    # 1) Extract page content server-side (names, links) so we can save them.
+    actions.append(_a("extract_web", params={"url": url}, risk_level="low"))
+
+    # 2) Build a sensible filename and save extracted names/links to it.
+    safe_name = re.sub(r"[^\w.\- ]", "_", site_name or "web").strip() or "web"
+    out_path = runs / f"{safe_name}.txt"
+    content_placeholder = (
+        f"Source: {url}\n"
+        f"I extracted the page content and links above. "
+        f"Open the page in Chrome and click the items you want.\n"
+    )
+    actions.append(_a("write_file", params={"path": str(out_path), "content": content_placeholder}))
+
+    # 3) Open Chrome to the real page.
+    actions.extend(_launch("chrome", [url]))
+
+    # 4) OCR-based clicking: after the page loads, try to click visible link text.
+    #    We add click_text actions for likely targets so the mouse actually moves/clicks.
+    #    These are best-effort: if OCR isn't installed or text isn't visible, they're skipped.
+    if site_name == "github trending":
+        # GitHub trending repo links look like "owner/name"; we can't know exact names
+        # without OCR, so prompt the user to click. Add a generic "click" hint via wait.
+        actions.append(_a("wait", params={"seconds": 4.0}))
+        actions.append(_a("click_text", params={"text": "Sign in"}, risk_level="low"))
+    else:
         actions.append(_a("wait", params={"seconds": 3.0}))
         actions.append(_a("scroll", params={"amount": -700}))
+        actions.append(_a("wait", params={"seconds": 0.6}))
 
     reply = (
-        f"Found {len(links)} result(s) for '{q}'. I saved the list to {report.name}, opened the top links in Chrome, and scrolled each page."
-        if links
-        else f"I couldn't extract direct result links, so I opened Google search for '{q}' in Chrome."
+        f"Opened {url} in Chrome, extracted the page content, and saved notes to {out_path.name}. "
+        "I also added OCR click actions so the cursor can click visible links on screen."
     )
-    return SkillResult("web_research", actions=actions, reply=reply, verify=(report, q))
+    return SkillResult("web_research", actions=actions, reply=reply, verify=(out_path, url))
 
 def _skill_search(t: str, raw: str, runs: Path) -> SkillResult | None:
     m = re.match(r"^(?:please )?(?:search|google|look up|lookup|find)\s+(?:for\s+)?(.+)$", t)

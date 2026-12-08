@@ -1,32 +1,41 @@
 from agent.skills import parse_skills
 
 
-def test_web_research_skill_finds_and_opens_links(monkeypatch, tmp_path):
-    import agent.skills as skills
-    from agent.web_research import WebLink
-
-    def fake_search(query, max_results=5, timeout=15):
-        return [
-            WebLink(title="Paper One", url="https://example.com/1"),
-            WebLink(title="Paper Two", url="https://example.com/2"),
-            WebLink(title="Paper Three", url="https://example.com/3"),
-        ]
-
-    monkeypatch.setattr(skills, "search_web", fake_search)
-    res = parse_skills("open chrome and search AI research papers and show top 3 links and open them and scroll down", tmp_path)
+def test_web_research_skill_extracts_and_opens(monkeypatch, tmp_path):
+    # "search AI research papers" -> web_research: extract google page, save file,
+    # launch chrome, scroll.
+    res = parse_skills("open chrome and search AI research papers and show top links and open them and scroll down", tmp_path)
     assert res is not None
     skill, plan = res
     assert "web_research" in skill.name
     assert plan is not None
     types = [a.type for a in plan.actions]
-    # should save/show results and open links in chrome and scroll
+    assert "extract_web" in types
     assert "write_file" in types
     assert "launch_app" in types
     assert "scroll" in types
-    urls = [str(a.params.get("args", [""])[0]) for a in plan.actions if a.type == "launch_app" and a.target.get("name") == "chrome" and a.params.get("args")]
-    assert "https://example.com/1" in urls
-    assert "https://example.com/2" in urls
-    assert "https://example.com/3" in urls
-    # report file should be created by write_file action target
+    # write_file targets a .txt report in runs
     write = next(a for a in plan.actions if a.type == "write_file")
-    assert "research_results" in str(write.params.get("path"))
+    assert write.params["path"].endswith(".txt")
+
+
+def test_github_trending_skill(monkeypatch, tmp_path):
+    # "open github trending repositories" -> extract github.com/trending, save, open chrome
+    res = parse_skills("open github find trending repositories", tmp_path)
+    assert res is not None
+    skill, plan = res
+    assert "web_research" in skill.name
+    types = [a.type for a in plan.actions]
+    assert "extract_web" in types
+    assert "launch_app" in types
+    # chrome should be launched with the trending URL
+    chrome = next(a for a in plan.actions if a.type == "launch_app" and a.target.get("name") == "chrome")
+    assert "github.com/trending" in str(chrome.params.get("args", []))
+
+
+def test_open_app_still_works():
+    # Plain "open notepad" must NOT be intercepted by web_research.
+    parsed = __import__("agent.skills", fromlist=["parse_skills"]).parse_skills("open notepad", __import__("pathlib").Path("runs"))
+    assert parsed is not None
+    skill, plan = parsed
+    assert skill.name == "open_app"
