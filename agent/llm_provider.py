@@ -37,14 +37,17 @@ Allowed action types and their fields:
 - read_text:    params {"path": "<file path>"}
 - open_url:     target {"url": "https://..."}   (http/https/file)
 - write_file:   params {"path": "<file path>", "content": "<text>"}
+- click_text:   params {"text": "<text on screen>"}   (uses OCR to find and click visible text)
+- extract_web:  params {"url": "<url>"}   (fetch a page server-side and extract title/text/links)
 
 Planning rules:
 - ids must be unique ("a0", "a1", ...).
 - Insert waits after launching apps / opening pages (1-3s as needed).
 - Prefer real browser actions for web tasks.
 - For "search on google/chrome": launch chrome/open_url to https://www.google.com/search?q=..., wait, then you may scroll.
-- For "open top N links": open each URL in a new tab by using launch_app chrome with args [url] OR open_url then ctrl+t is not needed; prefer launching/opening each URL directly.
+- For "open top N links": open each URL by launch_app chrome with args [url], then click_text to click links on screen.
 - For "show me results" include a write_file action to a .txt summary path when useful.
+- Use extract_web to pull page text/links server-side, then write_file to save names.
 - You may use capture to take screenshots.
 - Never output shell commands, code, or destructive actions unless explicitly requested.
 - Mark destructive actions (delete/send/submit/purchase) as risk_level "high" and requires_confirmation true.
@@ -75,10 +78,14 @@ Allowed action types and fields:
 - read_text:    params {"path": "<file path>"}
 - open_url:     target {"url": "https://..."}
 - write_file:   params {"path": "<file path>", "content": "<text>"}
+- click_text:   params {"text": "<text on screen>"}   (uses OCR to find and click visible text)
+- extract_web:  params {"url": "<url>"}   (fetch a page server-side and extract title/text/links)
 
 Rules:
 - Start by observing if unsure (capture screenshot / focus_window).
 - Prefer real browser actions for web tasks: launch_app chrome, open_url, type_text, hotkey ctrl+t, click, scroll.
+- Use extract_web to pull page text/links server-side, then write_file to save names.
+- Use click_text to click links/buttons visible on screen (the mouse moves and clicks for real).
 - You control the real desktop through validated JSON actions only, one action per reply.
 - Never output shell commands, code, or destructive actions unless explicitly requested.
 - Be practical: make measurable progress each step.
@@ -146,6 +153,80 @@ def parse_plan_json(content: str) -> ActionPlan:
     return plan
 
 
+def _offline_decide_next(
+    goal: str,
+    history: list[dict],
+    max_actions: int = 6,
+    _cache: dict | None = None,
+) -> dict:
+    """Shared offline next-step decider used by both providers as a fallback.
+
+    Compiles the instruction into an offline skill plan (via ``parse_skills``)
+    and returns one action per call, keyed by goal so the ReAct loop can execute
+    web actions step by step with no working LLM.
+    """
+    if _cache is None:
+        _cache = {}
+    from agent.skills import parse_skills
+
+    goal_l = (goal or "").lower()
+    cache_key = goal_l
+    if _cache.get("goal") != cache_key:
+        _cache["goal"] = cache_key
+        from config import RUNS_DIR
+
+        parsed = parse_skills(goal, RUNS_DIR)
+        actions: list[dict] = []
+        if parsed is not None:
+            _skill, plan = parsed
+            if plan is not None:
+                for a in plan.actions:
+                    d = a.model_dump()
+                    d["id"] = d.get("id") or f"x{len(actions)}"
+                    actions.append(d)
+        _cache["actions"] = actions
+
+    actions = _cache.get("actions", [])
+    attempted = len(history) if history else 0
+
+    if not actions or attempted >= len(actions):
+        return {
+            "done": True,
+            "thought": "Offline plan complete.",
+            "action": None,
+            "reply": "Finished the offline steps.",
+        }
+
+    nxt = actions[attempted]
+    if nxt.get("type") == "click_text":
+        try:
+            from perception.ocr import is_ocr_available
+
+            if not is_ocr_available():
+                return {
+                    "done": False,
+                    "thought": "OCR not available, skipping screen click.",
+                    "action": None,
+                    "reply": "Skipping screen click (install rapidocr-onnxruntime for OCR clicking).",
+                }
+        except Exception:
+            pass
+    thought = {
+        "launch_app": f"Launching {nxt.get('target', {}).get('name') or nxt.get('params', {}).get('name') or 'app'}",
+        "extract_web": f"Extracting {nxt.get('params', {}).get('url') or nxt.get('target', {}).get('url')}",
+        "write_file": "Saving results to a file.",
+        "click_text": "Clicking visible text on screen.",
+        "wait": "Waiting for the page to load.",
+        "scroll": "Scrolling the page.",
+    }.get(nxt.get("type"), "Running step.")
+    return {
+        "done": False,
+        "thought": thought,
+        "action": nxt,
+        "reply": f"Step {attempted + 1}/{len(actions)}: {thought}",
+    }
+
+
 class OpenAIProvider(LLMProvider):
     def __init__(
         self,
@@ -191,8 +272,8 @@ class OpenAIProvider(LLMProvider):
     def decide_next(self, goal: str, observation: dict, history: list[dict], max_actions: int = 6) -> dict | None:
         self.last_error = ""
         if not self.api_key:
-            self.last_error = "LLM_API_KEY is not set; cannot decide autonomously."
-            return None
+            # No key -> fall back to offline skill execution.
+            return _offline_decide_next(goal, history, max_actions)
         try:
             import requests
 
@@ -223,18 +304,29 @@ class OpenAIProvider(LLMProvider):
                     text = text[start:end + 1]
             data = json.loads(text)
             if not isinstance(data, dict):
-                return None
+                raise ValueError("LLM did not return a JSON object")
             data.setdefault("done", False)
             data.setdefault("thought", "")
             data.setdefault("reply", "")
+            # If the LLM has nothing useful to do, fall back to offline steps.
+            if data.get("done") and data.get("action") is None:
+                return data
+            if not data.get("action"):
+                return _offline_decide_next(goal, history, max_actions)
             return data
         except Exception as exc:
             self.last_error = f"LLM decide failed ({self.model}): {http_error_detail(exc)}"
-            return None
+            # Fall back to offline skill execution instead of stalling.
+            return _offline_decide_next(goal, history, max_actions)
 
 
 class MockProvider(LLMProvider):
-    """Offline rule-based planner (no network, no API key)."""
+    """Offline rule-based planner (no network, no API key).
+
+    Decides one autonomous step at a time by compiling the instruction into an
+    offline skill plan (via ``parse_skills``) and returning one action per call,
+    so the ReAct loop can execute web actions step by step with no API key.
+    """
 
     def plan(self, instruction: str) -> ActionPlan | None:
         from agent.planner import DEFAULT_SAVE_NAME, plan_from_instruction
@@ -243,17 +335,9 @@ class MockProvider(LLMProvider):
         return plan_from_instruction(instruction, RUNS_DIR / DEFAULT_SAVE_NAME)
 
     def decide_next(self, goal: str, observation: dict, history: list[dict], max_actions: int = 6) -> dict | None:
-        """Offline heuristic next step (no API key). Handles common PC tasks."""
-        g = (goal or "").lower()
-        obs_text = " ".join(str(v) for v in observation.values()) if observation else ""
-        # If a web/browser goal and no browser window seen, open chrome first.
-        browser_terms = ["chrome", "browser", "search", "google", "open", "link", "website", "youtube"]
-        has_browser = any(w in obs_text.lower() for w in ["chrome", "edge", "firefox", "browser"])
-        if any(t in g for t in browser_terms) and not has_browser and "chrome" not in g.lower():
-            return {"done": False, "thought": "Open Chrome to begin the web task.", "action": {"id": "x0", "type": "launch_app", "target": {"name": "chrome.exe"}}, "reply": "Opening Chrome..."}
-        if any(t in g for t in ["calculate", "math", "+", "*", "times"]):
-            return {"done": True, "thought": "Math handled by offline skills.", "action": None, "reply": "Use the calculator skill for math."}
-        return {"done": True, "thought": "No offline rule matched this goal.", "action": None, "reply": "I need an API key for free-form autonomous control."}
+        """Offline next-step decider (no network, no API key)."""
+        self.last_error = ""
+        return _offline_decide_next(goal, history, max_actions)
 
 
 def build_provider(provider_name: str | None = None) -> LLMProvider:
