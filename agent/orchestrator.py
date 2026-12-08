@@ -5,6 +5,7 @@ Pipeline: Observe -> Plan -> Execute -> Verify -> Recover
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -58,6 +59,7 @@ class GhostHandsOrchestrator:
     # ------------------------------------------------------------------ state
     def _reset_run_state(self) -> None:
         """Fresh per-run state so one orchestrator can run several tasks."""
+        self._stop_screen_watcher()
         self.action_stack = ActionStack()
         self.task_manager = TaskManager()
         self.memory = RunMemory()
@@ -71,6 +73,7 @@ class GhostHandsOrchestrator:
         self._stop_requested = False
         self._paused = False
         self._reset_run_state()
+        self._start_screen_watcher()
 
     def request_stop(self) -> None:
         self._stop_requested = True
@@ -299,12 +302,10 @@ class GhostHandsOrchestrator:
 
     # -------------------------------------------------------------- autonomy
     def observe(self) -> dict:
-        """Snapshot lightweight desktop context: last result only.
+        """Snapshot the live desktop: open windows + latest OCR screen text.
 
-        Window enumeration and screenshots are intentionally not captured here
-        (they can hang headless and are slow). The agent uses the explicit
-        ``capture`` action and OCR-based ``click_text`` action when it needs to
-        look at or click the screen.
+        A background screen watcher keeps capturing the screen so GhostHands
+        can always see what is on your screen and act on it.
         """
         observation: dict[str, Any] = {
             "step": len(self.memory.results),
@@ -313,6 +314,12 @@ class GhostHandsOrchestrator:
             "screenshot": "",
             "last_result": None,
         }
+        # Use the latest live screen observation from the watcher thread.
+        if self.memory.screen_observations:
+            obs = self.memory.screen_observations[-1]
+            observation["windows"] = obs.get("windows", [])
+            observation["ocr_text"] = obs.get("ocr_text", "")
+            observation["screenshot"] = obs.get("screenshot", "")
         last = self.memory.last_result()
         if last is not None:
             observation["last_result"] = {
@@ -322,6 +329,54 @@ class GhostHandsOrchestrator:
                 "message": last.message,
             }
         return observation
+
+    # -------------------------------------------------------------- screen watcher
+    def _start_screen_watcher(self) -> None:
+        """Start a background thread that continuously captures the screen + OCR."""
+        self._screen_watch_stop = threading.Event()
+        self._screen_watch_thread = threading.Thread(
+            target=self._screen_watch_loop, daemon=True, name="ghosthands-screen-watcher"
+        )
+        self._screen_watch_thread.start()
+
+    def _screen_watch_loop(self) -> None:
+        """Capture screenshot + OCR every ~2 seconds until stopped."""
+        while not self._screen_watch_stop.is_set():
+            try:
+                from perception.ocr import extract_text, is_ocr_available
+                from perception.screen_capture import capture_screenshot
+
+                shot = capture_screenshot(f"watch_{int(time.time())}.png")
+                entry: dict[str, Any] = {
+                    "ts": time.time(),
+                    "screenshot": str(shot),
+                    "ocr_text": "",
+                    "windows": [],
+                }
+                if is_ocr_available():
+                    ocr = extract_text(shot)
+                    entry["ocr_text"] = ocr.text[:3000]
+                try:
+                    from perception.window_detector import get_top_windows
+
+                    wins = get_top_windows() or []
+                    entry["windows"] = [
+                        {"title": w.title, "class": w.class_name, "active": w.is_active}
+                        for w in wins[:25]
+                    ]
+                except Exception:
+                    pass
+                self.memory.screen_observations.append(entry)
+                if len(self.memory.screen_observations) > 20:
+                    self.memory.screen_observations = self.memory.screen_observations[-20:]
+            except Exception:  # noqa: BLE001 - screen watching is best-effort
+                pass
+            self._screen_watch_stop.wait(2.0)
+
+    def _stop_screen_watcher(self) -> None:
+        """Stop the background screen watcher."""
+        if getattr(self, "_screen_watch_stop", None) is not None:
+            self._screen_watch_stop.set()
 
     def run_autonomous(
         self,

@@ -25,6 +25,7 @@ class RunMemory:
     results: list[StepResult] = field(default_factory=list)
     variables: dict[str, Any] = field(default_factory=dict)
     observations: list[dict] = field(default_factory=list)
+    screen_observations: list[dict] = field(default_factory=list)
     trace: list[dict] = field(default_factory=list)
 
     def add_result(self, task_id: str, action: Action, ok: bool, message: str, **evidence: Any) -> None:
