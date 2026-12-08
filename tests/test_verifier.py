@@ -1,4 +1,4 @@
-﻿"""Unit tests for the enhanced verifier (Teammate 2: Verification)."""
+"""Unit tests for the enhanced verifier (Teammate 2: Verification)."""
 
 import tempfile
 from pathlib import Path
@@ -52,16 +52,24 @@ def test_verify_path_allowed(tmp_path: Path) -> None:
     assert verify_path_allowed(p, [tmp_path]).ok is True
 
 
-def test_verify_path_allowed_rejected(tmp_path: Path) -> None:
+def test_verify_path_allowed_rejected_when_restricted(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("GHOSTHANDS_ALLOW_ANY_PATH", "false")
     other = Path(tempfile.mkdtemp()) / "outside.txt"
     other.write_text("x")
     assert verify_path_allowed(other, [tmp_path]).ok is False
 
 
-def test_verify_path_allowed_empty_dirs(tmp_path: Path) -> None:
+def test_verify_path_allowed_empty_dirs_when_restricted(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("GHOSTHANDS_ALLOW_ANY_PATH", "false")
     p = tmp_path / "file.txt"
     p.write_text("x")
     assert verify_path_allowed(p, []).ok is False
+
+
+def test_verify_path_allowed_by_default(tmp_path: Path) -> None:
+    p = tmp_path / "file.txt"
+    p.write_text("x")
+    assert verify_path_allowed(p, []).ok is True
 
 
 def test_verify_file_not_contains_empty_file(tmp_path: Path) -> None:

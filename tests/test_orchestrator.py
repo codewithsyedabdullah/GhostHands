@@ -1,4 +1,4 @@
-﻿"""Tests for orchestrator behavior (mocked)."""
+"""Tests for orchestrator behavior (mocked)."""
 
 from agent.orchestrator import GhostHandsOrchestrator
 

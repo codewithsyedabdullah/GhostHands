@@ -1,4 +1,4 @@
-﻿"""Basic tests for action schema validation."""
+"""Basic tests for action schema validation."""
 
 from agent.action_schema import safe_validate_action, validate_plan
 

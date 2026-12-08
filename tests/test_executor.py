@@ -1,4 +1,4 @@
-﻿"""Tests for action executor dispatch (mocked)."""
+"""Tests for action executor dispatch (mocked)."""
 
 from agent.action_schema import Action
 from execution.action_executor import ActionExecutor

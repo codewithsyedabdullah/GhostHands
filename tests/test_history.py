@@ -1,4 +1,4 @@
-﻿"""Basic tests for action history."""
+"""Basic tests for action history."""
 
 from storage.history import ActionHistory
 

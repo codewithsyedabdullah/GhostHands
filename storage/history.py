@@ -1,4 +1,4 @@
-﻿"""Action history storage for GhostHands."""
+"""Action history storage for GhostHands."""
 
 from __future__ import annotations
 

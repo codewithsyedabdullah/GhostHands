@@ -1,4 +1,4 @@
-﻿from agent.intent_router import parse_instruction
+from agent.intent_router import parse_instruction
 
 
 def test_parse_notepad_demo():
