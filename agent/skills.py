@@ -261,7 +261,11 @@ def _skill_web_research(t: str, raw: str, runs: Path) -> SkillResult | None:
         actions.append(_a("wait", params={"seconds": 3.0}))
         actions.append(_a("scroll", params={"amount": -700}))
 
-    reply = f"Found {len(links)} result(s) for '{q}'. Saved to {report.name} and opened them in Chrome." if links else f"No direct links found; opened Google search for '{q}'."
+    reply = (
+        f"Found {len(links)} result(s) for '{q}'. I saved the list to {report.name}, opened the top links in Chrome, and scrolled each page."
+        if links
+        else f"I couldn't extract direct result links, so I opened Google search for '{q}' in Chrome."
+    )
     return SkillResult("web_research", actions=actions, reply=reply, verify=(report, q))
 
 def _skill_search(t: str, raw: str, runs: Path) -> SkillResult | None:
