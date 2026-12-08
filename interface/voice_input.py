@@ -187,14 +187,42 @@ def is_voice_available() -> bool:
         return False
 
 
+def _powershell_quote(text: str) -> str:
+    """Escape a string for safe interpolation into a single-quoted PowerShell string."""
+    return text.replace("'", "''")
+
+
 def speak(text: str) -> None:
-    """Speak text using Windows built-in SAPI TTS (best-effort)."""
-    safe = text.replace("'", "''")
+    """Speak text using Windows built-in SAPI TTS with a free American voice.
+
+    Enumerates installed voices and prefers a premium American English voice
+    (e.g. Microsoft David Desktop / Microsoft Zira Desktop) so GhostHands
+    sounds natural with no API key and no network. Falls back to the default
+    voice if no US voice is found.
+    """
+    safe = _powershell_quote(text)
+    voice_name = os.getenv("GHOSTHANDS_VOICE", "").strip()
+    prefer_us = os.getenv("GHOSTHANDS_PREFER_US_VOICE", "true").lower() == "true"
     cmd = (
         "Add-Type -AssemblyName System.Speech; "
         "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-        f"$s.Speak('{safe}');"
+        + (
+            f"$s.SelectVoice('{_powershell_quote(voice_name)}'); "
+            if voice_name
+            else (
+                "if ('$true' -eq '$prefer') { "
+                "$voices = $s.GetInstalledVoices(); "
+                "$us = $voices | Where-Object { $_.VoiceInfo.Culture.Name -eq 'en-US' }; "
+                "if ($us.Count -gt 0) { $s.SelectVoice($us[0].VoiceInfo.Name) }; "
+                "} "
+            )
+        )
+        + f"$s.Speak('{safe}');"
     )
+    if prefer_us:
+        cmd = cmd.replace("$prefer", "$true")
+    else:
+        cmd = cmd.replace("$prefer", "$false")
     try:
         subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True, text=True, timeout=30, check=False)
     except Exception:  # noqa: BLE001 - speech is best-effort, never crash the UI

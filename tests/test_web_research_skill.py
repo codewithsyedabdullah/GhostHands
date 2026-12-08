@@ -2,8 +2,8 @@ from agent.skills import parse_skills
 
 
 def test_web_research_skill_finds_and_opens_links(monkeypatch, tmp_path):
-    from agent.web_research import WebLink
     import agent.skills as skills
+    from agent.web_research import WebLink
 
     def fake_search(query, max_results=5, timeout=15):
         return [

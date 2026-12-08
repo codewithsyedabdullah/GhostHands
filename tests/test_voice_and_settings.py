@@ -58,6 +58,48 @@ def test_mask_key_never_shows_full_key():
     assert settings_store.mask_key("") == "(not set)"
 
 
+def test_speak_selects_us_voice_when_available(monkeypatch):
+    from interface import voice_input
+
+    calls = []
+
+    def fake_run(cmdlist, **kwargs):
+        calls.append(cmdlist[-1])
+        class R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        return R()
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setenv("GHOSTHANDS_PREFER_US_VOICE", "true")
+    voice_input.speak("hello test")
+    script = calls[-1]
+    assert "en-US" in script
+    assert "hello test" in script
+
+
+def test_speak_uses_configured_voice_name(monkeypatch):
+    from interface import voice_input
+
+    calls = []
+
+    def fake_run(cmdlist, **kwargs):
+        calls.append(cmdlist[-1])
+        class R:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+        return R()
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setenv("GHOSTHANDS_VOICE", "Microsoft David Desktop")
+    voice_input.speak("hi there")
+    script = calls[-1]
+    assert "Microsoft David Desktop" in script
+    assert "hi there" in script
+
+
 def test_check_connection_reports_bad_key(monkeypatch):
     class R:
         status_code = 401

@@ -87,6 +87,8 @@ class VoiceConfig:
     enabled: bool = os.getenv("GHOSTHANDS_VOICE_ENABLED", "true").lower() == "true"
     engine: str = os.getenv("GHOSTHANDS_VOICE_ENGINE", "windows_sapi")
     speak_responses: bool = os.getenv("GHOSTHANDS_VOICE_SPEAK_RESPONSES", "true").lower() == "true"
+    voice: str = os.getenv("GHOSTHANDS_VOICE", "")  # e.g. "Microsoft David Desktop" (leave empty = auto US)
+    prefer_us_voice: bool = os.getenv("GHOSTHANDS_PREFER_US_VOICE", "true").lower() == "true"
 
 
 @dataclass(slots=True)
