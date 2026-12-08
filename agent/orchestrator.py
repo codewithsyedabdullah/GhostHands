@@ -299,7 +299,13 @@ class GhostHandsOrchestrator:
 
     # -------------------------------------------------------------- autonomy
     def observe(self) -> dict:
-        """Snapshot the current desktop: screenshot, OCR text, open windows, last result."""
+        """Snapshot lightweight desktop context: last result only.
+
+        Window enumeration and screenshots are intentionally not captured here
+        (they can hang headless and are slow). The agent uses the explicit
+        ``capture`` action and OCR-based ``click_text`` action when it needs to
+        look at or click the screen.
+        """
         observation: dict[str, Any] = {
             "step": len(self.memory.results),
             "windows": [],
@@ -307,23 +313,6 @@ class GhostHandsOrchestrator:
             "screenshot": "",
             "last_result": None,
         }
-        try:
-            from perception.window_detector import get_top_windows
-            wins = get_top_windows() or []
-            observation["windows"] = [
-                {"title": w.title, "class": w.class_name, "active": w.is_active}
-                for w in wins[:25]
-            ]
-        except Exception:
-            pass
-        try:
-            from perception.ocr import capture_screenshot, extract_text
-            shot = capture_screenshot(f"obs_{len(self.memory.results)}.png")
-            observation["screenshot"] = str(shot)
-            ocr = extract_text(shot)
-            observation["ocr_text"] = ocr.text[:2000]
-        except Exception:
-            pass
         last = self.memory.last_result()
         if last is not None:
             observation["last_result"] = {
@@ -374,13 +363,12 @@ class GhostHandsOrchestrator:
             decision = self.provider.decide_next(
                 instruction, observation, self.memory.trace, max_actions=limit
             )
+            # If the LLM provider is unavailable or returns nothing usable,
+            # fall back to the offline skill planner so the agent still acts.
             if decision is None:
-                decision = {
-                    "done": True,
-                    "thought": "No provider available to decide.",
-                    "action": None,
-                    "reply": "I could not decide the next step (no LLM configured).",
-                }
+                from agent.llm_provider import _offline_decide_next
+
+                decision = _offline_decide_next(instruction, self.memory.trace, limit)
             done = bool(decision.get("done"))
             thought = str(decision.get("thought", ""))
             reply = str(decision.get("reply", ""))
@@ -393,10 +381,21 @@ class GhostHandsOrchestrator:
 
             # ---- Act
             if action_payload is None:
-                # Stuck: capture once more then report inability.
-                self.history.add("autonomous", "stuck", "No action returned by planner.")
-                self.fsm.transition("FAILED")
-                return AutonomousResult(False, "Agent could not determine next action.", steps, False, reply, self.memory.trace)
+                # No action this turn (e.g. OCR click skipped). Record it in the
+                # trace so the planner advances past it, then keep looping.
+                trace_entry = {
+                    "step": steps + 1,
+                    "thought": thought,
+                    "action": None,
+                    "ok": True,
+                    "message": reply or "No action this turn.",
+                    "observation": observation,
+                }
+                self.memory.trace.append(trace_entry)
+                steps += 1
+                if on_step:
+                    on_step(f"step {steps}: skipped ({reply})")
+                continue
 
             try:
                 action = action_payload if isinstance(action_payload, Action) else validate_action(action_payload)
