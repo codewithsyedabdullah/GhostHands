@@ -48,7 +48,8 @@ def _restore(saved):
             sys.modules[key] = value
 
 
-def test_modern_ui_builds_runs_and_opens_settings():
+def test_modern_ui_builds_runs_and_opens_settings(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
     saved = _install_stubs()
     try:
         import interface.app as app

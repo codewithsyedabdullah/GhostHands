@@ -342,10 +342,11 @@ class GhostHandsApp(ctk.CTk):
                 from agent.orchestrator import GhostHandsOrchestrator
 
                 self._orchestrator = GhostHandsOrchestrator()
-                result = self._orchestrator.run_instruction(
+                # Autonomous ReAct loop: Observe -> Think -> Act -> Observe ...
+                result = self._orchestrator.run_autonomous(
                     task,
-                    confirm=self._confirm_from_worker,
-                    on_plan=lambda plan, src: self.after(0, lambda p=plan, s=src: self._show_plan(p, s)),
+                    confirm=self._confirm_action_from_worker,
+                    on_step=lambda s: self.after(0, lambda m=s: self._bubble(m, "muted")),
                     on_progress=lambda i, n, _a, st: self.after(0, lambda: self._on_progress(i, n, st)),
                 )
                 self.after(0, lambda: self._handle_run_result(result))
@@ -355,12 +356,43 @@ class GhostHandsApp(ctk.CTk):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _confirm_action_from_worker(self, action) -> bool:
+        """Ask for approval of a single autonomous action on the UI thread."""
+        answer: dict[str, bool] = {}
+        done = threading.Event()
+
+        def ask() -> None:
+            flag = "  [HIGH RISK]" if action.risk_level == "high" or action.requires_confirmation else ""
+            detail = (
+                action.target.get("name")
+                or action.target.get("title")
+                or action.target.get("url")
+                or action.params.get("text")
+                or action.params.get("url")
+                or action.params.get("path")
+                or "+".join(map(str, action.params.get("keys", [])))
+            )
+            answer["ok"] = bool(
+                messagebox.askyesno(
+                    "Approve this action?",
+                    f"{action.type}{flag}\n{detail}\n\nRun it on your computer?",
+                )
+            )
+            done.set()
+
+        self.after(0, ask)
+        done.wait(300)
+        return answer.get("ok", False)
+
     def _handle_run_result(self, result) -> None:
         self._running = False
         if result.ok:
             self._set_status("COMPLETED")
             self.progress.set(1)
-            self._bubble(result.message, "success")
+            extra = ""
+            if getattr(result, "steps", None):
+                extra = f" ({result.steps} step(s))"
+            self._bubble(result.message + extra, "success")
             self._say(result.reply or "Done.")
         else:
             stopped = result.message.startswith("Stopped")
