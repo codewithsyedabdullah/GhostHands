@@ -1,4 +1,9 @@
-﻿"""GhostHands entry point."""
+"""GhostHands entry point.
+
+    python main.py                      # open the desktop UI
+    python main.py --demo-notepad       # run the Notepad demo from the terminal
+    python main.py --run "Open Notepad and write 'hi'"   # plan + run any instruction
+"""
 
 from __future__ import annotations
 
@@ -7,25 +12,39 @@ import argparse
 from config import ensure_runtime_dirs
 
 
+def _cli_confirm(plan) -> bool:
+    print(f"\nPlan: {plan.goal}")
+    for action in plan.actions:
+        flag = "  [HIGH RISK]" if action.risk_level == "high" or action.requires_confirmation else ""
+        print(f"  {action.id}: {action.type} target={action.target} params={action.params}{flag}")
+    answer = input("\nExecute this plan on your desktop? [y/N] ").strip().lower()
+    return answer in ("y", "yes")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="GhostHands")
-    parser.add_argument("--demo-notepad", action="store_true", help="Run Phase 1 Notepad demo")
+    parser.add_argument("--demo-notepad", action="store_true", help="Run the Notepad demo")
     parser.add_argument("--text", default="Hello from GhostHands", help="Text for Notepad demo")
+    parser.add_argument("--run", metavar="INSTRUCTION", help="Plan and run a natural-language instruction")
+    parser.add_argument("--provider", default=None, help="LLM provider: mock (default) or openai")
     args = parser.parse_args()
 
     ensure_runtime_dirs()
 
-    if args.demo_notepad:
+    if args.demo_notepad or args.run:
         from agent.orchestrator import GhostHandsOrchestrator
 
-        orch = GhostHandsOrchestrator()
-        result = orch.run_notepad_demo(text=args.text)
+        orch = GhostHandsOrchestrator(provider_name=args.provider)
+        if args.run:
+            result = orch.run_instruction(args.run, on_step=print, confirm=_cli_confirm)
+        else:
+            result = orch.run_notepad_demo(text=args.text, on_step=print)
         print(result.message)
         if result.output_path:
             print(f"Output: {result.output_path}")
         raise SystemExit(0 if result.ok else 1)
 
-    from interface.app import run_app
+    from interface.launcher import run_app
 
     run_app()
 

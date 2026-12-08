@@ -1,4 +1,4 @@
-﻿# GhostHands
+# GhostHands
 
 > An AI-powered desktop automation agent that understands natural-language instructions and operates a real Windows computer.
 
@@ -15,7 +15,7 @@ It is **not** a chatbot that tells you what to do - it performs the actions on y
 
 ## Core Pipeline
 
-**Observe -> Understand -> Plan -> Execute -> Verify -> Recover**
+**Observe → Understand → Plan → Execute → Verify → Recover**
 
 1. **Observe** - capture screenshot, detect windows/UI elements, read text (OCR), prefer Windows accessibility (UIA).
 2. **Understand** - interpret the user instruction in current screen context.
@@ -24,16 +24,17 @@ It is **not** a chatbot that tells you what to do - it performs the actions on y
 5. **Verify** - confirm the expected result happened (never assume a click worked).
 6. **Recover** - retry / re-observe / replan / ask user when something fails.
 
-## Features / Milestones
+## Features (planned / in progress)
 
-- [x] **Milestone 0 - Research & Architecture** (docs, contracts, roadmap)
-- [x] **Milestone 1 - Desktop Automation Foundation** (Notepad demo, voice input, action logging)
-- [x] **Milestone 2 - DSA Engine** (manual Graph/BFS/DFS/Priority Queue/State Machine/Stack/A*)
-- [x] **Milestone 3 - AI Planner** (task planning, validated JSON actions, LLM provider abstraction, memory)
-- [x] **Milestone 4 - Advanced Perception** (window detection, accessibility traversal, OCR stub, element grounding)
-- [x] **Milestone 5 - Verification & Recovery** (post-action checks, retry/recovery policy, safety guardrails)
-- [x] **Milestone 6 - Desktop UI (Tkinter)** (dashboard, controls, logs, screenshot preview, voice controls)
-- [x] **Milestone 7 - Testing, CI, Docs & Release** (pytest, ruff, GitHub Actions, docs)
+- [x] Project architecture & team work assignment (Phase 0)
+- [x] Phase 1 demo: open Notepad, type text, save file, verify content, show action history
+- [ ] Manual DSA engine (Graph, BFS, DFS, Priority Queue/Heap, FSM, Stack, A*) used in real agent flow
+- [ ] AI planner (LLM provider abstraction, structured JSON actions, validated execution)
+- [ ] Accessibility + OCR + visual grounding
+- [ ] Verification & recovery
+- [ ] Tkinter desktop dashboard (preview, logs, controls, settings)
+- [x] Voice input/output (free Windows speech recognition + TTS)
+- [x] Safety controls: pause/resume/stop, confirmations, limits, no arbitrary code execution
 
 ## Technology
 
@@ -41,31 +42,55 @@ It is **not** a chatbot that tells you what to do - it performs the actions on y
 - **Tkinter** - desktop UI
 - **PyAutoGUI / PyWinAuto / PyWin32** - Windows automation
 - **MSS + Pillow + OpenCV** - screenshots & visual processing
-- **RapidOCR (ONNX)** - OCR (lightweight, CPU-friendly; optional/stub-safe)
+- **RapidOCR (ONNX)** - OCR (lightweight, CPU-friendly)
 - **Pydantic / JSON schema validation** - safe action validation
 - **Pytest + Ruff** - tests and quality
 - **GitHub Actions** - CI
 
 No arbitrary Python execution from LLM output. Every action is validated before execution.
 
-## Installation (development)
+## Quick start (Windows 10/11, Python 3.11+)
 
-```bash
-# 1. Create/activate a virtual environment (recommended)
+Double-click, in this order:
+
+1. `setup_windows.bat` - creates `.venv`, installs dependencies, creates `.env`
+2. `run_ui.bat` - opens the GhostHands desktop app (click **Run Demo**)
+
+Or from a terminal:
+
+```powershell
 python -m venv .venv
 .venv\Scripts\activate
-
-# 2. Install dependencies
-pip install -r requirements.txt
 pip install -r requirements-dev.txt
-
-# 3. Configure environment
 copy .env.example .env
-# Edit .env with your settings (never commit secrets)
 
-# 4. Run GhostHands
-python main.py
+python main.py                  # desktop UI
+python main.py --demo-notepad   # Notepad demo from the terminal
+python main.py --demo-notepad --text "My own text"
+python main.py --run "Open Notepad and write 'hi'"   # plan + approve + run
 ```
+
+### What you can say (no API key needed)
+
+- `Open Notepad and write 'Hello team'` (saved + verified on disk)
+- `Search Google for best laptops` / `search for cats on YouTube` / `open github.com`
+- `Calculate 125 * 8` / `what is twelve times seven`
+- `Take a screenshot` / `volume up` / `show desktop` / `what time is it`
+- `Create a file named todo with text buy milk`
+- Chains: `Open Calculator and then take a screenshot`
+
+Add an API key (see `docs/API_KEY_SETUP.md`) for free-form commands and Whisper voice.
+
+**While a run is active, do not touch the mouse or keyboard** - GhostHands is
+driving them. Emergency stop: slam the mouse into any screen corner (PyAutoGUI
+fail-safe), or press **Stop** in the UI.
+
+The default planner is offline (`LLM_PROVIDER=mock`). To let an LLM plan
+arbitrary tasks, set `LLM_PROVIDER=openai` and `LLM_API_KEY` in `.env`
+(`LLM_BASE_URL` points to any OpenAI-compatible server, e.g. a local Ollama).
+Every LLM plan is schema-validated and shown for approval before it runs.
+
+Optional OCR: `pip install -r requirements-optional.txt`.
 
 ## Testing
 
