@@ -58,8 +58,8 @@ class GhostHandsApp(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
         self.title(CONFIG.app_name)
-        self.geometry("1280x820")
-        self.minsize(1000, 680)
+        self.geometry("920x640")
+        self.minsize(760, 520)
         self.configure(fg_color=C["bg"])
         self._listening = False
         self._running = False
@@ -68,7 +68,6 @@ class GhostHandsApp(ctk.CTk):
         self._step_labels: list = []
         self._images: list = []
         self.auto_run_voice = ctk.BooleanVar(value=True)
-
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
         self._build_sidebar()
@@ -79,48 +78,50 @@ class GhostHandsApp(ctk.CTk):
 
     # ---------------------------------------------------------------- sidebar
     def _build_sidebar(self) -> None:
-        side = ctk.CTkFrame(self, width=270, corner_radius=0, fg_color=C["side"])
+        side = ctk.CTkFrame(self, width=200, corner_radius=0, fg_color=C["side"])
         side.grid(row=0, column=0, sticky="nsw")
         side.grid_propagate(False)
         side.grid_rowconfigure(4, weight=1)
 
-        ctk.CTkLabel(side, text="GhostHands", font=_font(24, "bold"), text_color=C["text"]).grid(
-            row=0, column=0, sticky="w", padx=22, pady=(24, 0))
-        ctk.CTkLabel(side, text="Your computer, on voice command", font=_font(11), text_color=C["muted"]).grid(
-            row=1, column=0, sticky="w", padx=22, pady=(0, 14))
+        ctk.CTkLabel(side, text="GhostHands", font=_font(18, "bold"), text_color=C["text"]).grid(
+            row=0, column=0, sticky="w", padx=14, pady=(16, 0))
+        ctk.CTkLabel(side, text="PC control by voice", font=_font(10), text_color=C["muted"]).grid(
+            row=1, column=0, sticky="w", padx=14, pady=(0, 12))
 
         ctk.CTkButton(
-            side, text="+  New chat", height=38, corner_radius=12, font=_font(13, "bold"),
+            side, text="+ New chat", height=32, corner_radius=10, font=_font(12, "bold"),
             fg_color=C["accent"], hover_color=C["accent_hover"], command=self._new_chat,
-        ).grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 14))
+        ).grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 10))
 
-        ctk.CTkLabel(side, text="QUICK ACTIONS", font=_font(10, "bold"), text_color=C["muted"]).grid(
-            row=3, column=0, sticky="w", padx=22, pady=(4, 4))
+        ctk.CTkLabel(side, text="QUICK ACTIONS", font=_font(9, "bold"), text_color=C["muted"]).grid(
+            row=3, column=0, sticky="w", padx=14, pady=(2, 2))
         quick = ctk.CTkScrollableFrame(side, fg_color="transparent", corner_radius=0)
-        quick.grid(row=4, column=0, sticky="nsew", padx=8)
+        quick.grid(row=4, column=0, sticky="nsew", padx=6)
         for label, command in QUICK:
             ctk.CTkButton(
-                quick, text=label, anchor="w", height=34, corner_radius=10, font=_font(13),
+                quick, text=label, anchor="w", height=28, corner_radius=8, font=_font(11),
                 fg_color="transparent", hover_color=C["card2"], text_color=C["text"],
                 command=lambda c=command: self._use_text(c),
-            ).pack(fill="x", padx=6, pady=1)
+            ).pack(fill="x", padx=4, pady=1)
 
-        ctk.CTkLabel(side, text="RECENT", font=_font(10, "bold"), text_color=C["muted"]).grid(
-            row=5, column=0, sticky="w", padx=22, pady=(10, 2))
-        self.history_frame = ctk.CTkScrollableFrame(side, fg_color="transparent", corner_radius=0, height=130)
-        self.history_frame.grid(row=6, column=0, sticky="ew", padx=8)
+        ctk.CTkLabel(side, text="RECENT", font=_font(9, "bold"), text_color=C["muted"]).grid(
+            row=5, column=0, sticky="w", padx=14, pady=(8, 2))
+        self.history_frame = ctk.CTkScrollableFrame(side, fg_color="transparent", corner_radius=0, height=100)
+        self.history_frame.grid(row=6, column=0, sticky="ew", padx=6)
 
-        card = ctk.CTkFrame(side, corner_radius=14, fg_color=C["card"])
-        card.grid(row=7, column=0, sticky="ew", padx=14, pady=(10, 8))
-        self.planner_label = ctk.CTkLabel(card, text="", font=_font(11), text_color=C["text"], anchor="w", justify="left", wraplength=210)
-        self.planner_label.pack(fill="x", padx=14, pady=(10, 0))
-        self.voice_label = ctk.CTkLabel(card, text="", font=_font(11), text_color=C["muted"], anchor="w", justify="left", wraplength=210)
-        self.voice_label.pack(fill="x", padx=14, pady=(2, 10))
+        card = ctk.CTkFrame(side, corner_radius=10, fg_color=C["card"])
+        card.grid(row=7, column=0, sticky="ew", padx=10, pady=(8, 6))
+        self.planner_label = ctk.CTkLabel(card, text="", font=_font(10), text_color=C["text"], anchor="w", justify="left", wraplength=160)
+        self.planner_label.pack(fill="x", padx=10, pady=(8, 0))
+        self.voice_label = ctk.CTkLabel(card, text="", font=_font(10), text_color=C["muted"], anchor="w", justify="left", wraplength=160)
+        self.voice_label.pack(fill="x", padx=10, pady=(2, 0))
+        self.screen_label = ctk.CTkLabel(card, text="\u25CF  Watching your screen", font=_font(10), text_color=C["teal"], anchor="w", justify="left", wraplength=160)
+        self.screen_label.pack(fill="x", padx=10, pady=(2, 8))
 
         ctk.CTkButton(
-            side, text="Settings / API key", height=36, corner_radius=10, font=_font(12, "bold"),
+            side, text="Settings / API key", height=30, corner_radius=8, font=_font(11, "bold"),
             fg_color=C["card2"], hover_color=C["line"], text_color=C["text"], command=self._open_settings,
-        ).grid(row=8, column=0, sticky="ew", padx=14, pady=(0, 18))
+        ).grid(row=8, column=0, sticky="ew", padx=10, pady=(0, 14))
 
     # ------------------------------------------------------------------- main
     def _build_main(self) -> None:
