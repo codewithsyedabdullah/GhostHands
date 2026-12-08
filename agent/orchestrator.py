@@ -1,4 +1,4 @@
-﻿"""Orchestrator for GhostHands (Teammate A).
+"""Orchestrator for GhostHands (Teammate A).
 
 Pipeline: Observe -> Plan -> Execute -> Verify -> Recover
 """
@@ -14,15 +14,16 @@ from typing import Any
 from agent.action_schema import Action, ActionPlan
 from agent.llm_provider import build_provider
 from agent.memory import RunMemory, StepResult
-from agent.planner import TaskPlanner, plan_from_instruction
+from agent.planner import DEFAULT_SAVE_NAME, build_notepad_plan
+from agent.skills import SkillResult, parse_skills
 from agent.task_manager import Task, TaskManager
 from algorithms.action_stack import ActionRecord, ActionStack
 from algorithms.state_machine import AGENT_STATES, AGENT_TRANSITIONS, StateMachine
-from config import RUNS_DIR, ensure_runtime_dirs
+from config import CONFIG, RUNS_DIR, ensure_runtime_dirs
 from execution.action_executor import ActionExecutor
 from storage.history import ActionHistory
 from verification.recovery import RecoveryPolicy
-from verification.verifier import verify_file_contains
+from verification.verifier import wait_for_file_contains
 
 
 @dataclass
@@ -30,107 +31,116 @@ class DemoResult:
     ok: bool
     message: str
     output_path: Path | None = None
+    reply: str = ""
 
 
 class GhostHandsOrchestrator:
     def __init__(self, provider_name: str | None = None) -> None:
         self.executor = ActionExecutor()
         self.history = ActionHistory()
-        self.action_stack = ActionStack()
-        self.task_manager = TaskManager()
-        self.planner = TaskPlanner()
-        self.memory = RunMemory()
-        self.fsm = StateMachine(set(AGENT_STATES), dict(AGENT_TRANSITIONS), "IDLE")
         self.recovery = RecoveryPolicy()
         self.provider = build_provider(provider_name)
+        self.verify_timeout_s = 8.0
         self._stop_requested = False
         self._paused = False
+        self._reset_run_state()
+
+    # ------------------------------------------------------------------ state
+    def _reset_run_state(self) -> None:
+        """Fresh per-run state so one orchestrator can run several tasks."""
+        self.action_stack = ActionStack()
+        self.task_manager = TaskManager()
+        self.memory = RunMemory()
+        self.fsm = StateMachine(set(AGENT_STATES), dict(AGENT_TRANSITIONS), "IDLE")
+        self.recovery = RecoveryPolicy(
+            max_retries=self.recovery.max_retries,
+            retry_backoff_seconds=self.recovery.retry_backoff_seconds,
+        )
+
+    def _begin_run(self) -> None:
+        self._stop_requested = False
+        self._paused = False
+        self._reset_run_state()
 
     def request_stop(self) -> None:
         self._stop_requested = True
 
     def pause(self) -> None:
-        if self.fsm.can_transition("PAUSED"):
-            self.fsm.transition("PAUSED")
-            self._paused = True
+        self._paused = True
+        self.history.add("orchestrator", "paused", "Paused by user")
 
     def resume(self) -> None:
         self._paused = False
-        if self.fsm.current == "PAUSED":
-            self.fsm.transition("EXECUTING")
+        self.history.add("orchestrator", "resumed", "Resumed by user")
 
     def _wait_if_paused(self) -> bool:
+        """Block while paused. Returns True if a stop was requested meanwhile."""
         while self._paused and not self._stop_requested:
             time.sleep(0.2)
         return self._stop_requested
 
-    def plan_instruction(self, instruction: str) -> ActionPlan | None:
-        if not self.fsm.can_transition("PLANNING"):
-            return None
-        self.fsm.transition("PLANNING")
-        self.memory.goal = instruction
+    # --------------------------------------------------------------- planning
+    def load_plan(self, plan: ActionPlan) -> None:
+        """Register a validated plan: one task per action, chained by dependency."""
+        if not self.fsm.transition("PLANNING"):
+            raise RuntimeError(f"Cannot plan while in state {self.fsm.current}")
+        self.memory.goal = plan.goal
+        self.memory.plan = plan
+        for idx, action in enumerate(plan.actions):
+            self.task_manager.add_task(
+                Task(
+                    id=f"t{idx}",
+                    description=action.type,
+                    dependencies=[f"t{idx - 1}"] if idx > 0 else [],
+                    priority=float(idx),
+                )
+            )
+        # Fails loudly on a circular dependency instead of hanging later.
+        self.task_manager.execution_order()
+        self.fsm.transition("OBSERVING")
 
-        plan: ActionPlan | None = None
-        try:
-            plan = self.provider.plan(instruction)
-            if plan is None:
-                plan = plan_from_instruction(instruction)
+    def plan_instruction(self, instruction: str) -> tuple[ActionPlan | None, SkillResult | None, str]:
+        """Understand an instruction. Returns (plan, skill, source).
+
+        source is "skill" (offline), "llm" (API) or "" (not understood).
+        Offline skills are tried first so common commands work with no API key.
+        """
+        self._begin_run()
+        parsed = parse_skills(instruction, RUNS_DIR)
+        if parsed is not None:
+            skill, plan = parsed
             if plan is not None:
-                self.memory.plan = plan
-                for idx, action in enumerate(plan.actions):
-                    task_id = f"t{idx}"
-                    deps = [f"t{idx - 1}"] if idx > 0 else []
-                    self.task_manager.add_task(
-                        Task(
-                            id=task_id,
-                            description=action.type,
-                            dependencies=deps,
-                            priority=float(idx),
-                        )
-                    )
-                self.fsm.transition("OBSERVING")
-            else:
-                self.fsm.transition("IDLE")
-        except Exception:
-            self.fsm.transition("FAILED")
-            raise
-        return plan
+                self.load_plan(plan)
+            return plan, skill, "skill"
+        plan = self.provider.plan(instruction)
+        if plan is not None:
+            self.load_plan(plan)
+            return plan, None, "llm"
+        return None, None, ""
 
+    # -------------------------------------------------------------- execution
     def execute_next(self) -> StepResult | None:
-        if not self.fsm.can_transition("EXECUTING"):
-            return None
-        self.fsm.transition("EXECUTING")
-
         task = self.task_manager.next_ready_task()
         if task is None:
-            self.fsm.transition("IDLE")
-            return None
+            return None  # nothing left; state stays VERIFYING so we can verify
 
         action: Action | None = None
-        if self.memory.plan is not None:
-            index = int(task.id[1:]) if task.id.startswith("t") else None
-            if index is not None and index < len(self.memory.plan.actions):
+        if self.memory.plan is not None and task.id.startswith("t"):
+            index = int(task.id[1:])
+            if index < len(self.memory.plan.actions):
                 action = self.memory.plan.actions[index]
-
         if action is None:
             self.task_manager.mark_completed(task.id)
-            self.fsm.transition("IDLE")
             return None
 
+        self.fsm.transition("EXECUTING")
         result = self.executor.execute(action)
-        ok = result.ok
-        step = StepResult(
-            task_id=task.id,
-            action=action,
-            ok=ok,
-            message=result.message,
-            evidence=getattr(result, "evidence", {}),
+        ok = bool(result.ok)
+        evidence = getattr(result, "evidence", {}) or {}
+        self.memory.add_result(task.id, action, ok, result.message, **evidence)
+        self.history.add(
+            action.type, "success" if ok else "failed", result.message, action_id=action.id
         )
-        self.memory.add_result(
-            task.id, action, ok, result.message, **getattr(result, "evidence", {})
-        )
-
-        self.history.add(action.type, "success" if ok else "failed", result.message, action_id=action.id)
         self.action_stack.push(
             ActionRecord(
                 action_id=action.id,
@@ -140,20 +150,31 @@ class GhostHandsOrchestrator:
             )
         )
 
+        retrying = False
         if ok:
+            self.recovery.clear_retry_record(task.id)
             self.task_manager.mark_completed(task.id)
             self.fsm.transition("VERIFYING")
         else:
-            self._handle_failure(task, action, result)
-            self.fsm.transition("IDLE")
+            self.fsm.transition("RECOVERING")
+            retrying = self._handle_failure(task, action, result)
+            self.fsm.transition("OBSERVING" if retrying else "FAILED")
 
-        return step
+        return StepResult(
+            task_id=task.id,
+            action=action,
+            ok=ok,
+            message=result.message,
+            evidence=dict(evidence),
+            retrying=retrying,
+        )
 
-    def _handle_failure(self, task: Task, action: Action, result: Any) -> None:
-        attempt = self.task_manager.failed_count() + 1
+    def _handle_failure(self, task: Task, action: Action, result: Any) -> bool:
+        """Decide what to do after a failed action. Returns True if it will be retried."""
+        record = self.recovery.record_failure(task.id, action.type, result.message)
         decision = self.recovery.decide(
             action_type=action.type,
-            attempt=attempt,
+            attempt=record.attempts,
             risk_level=action.risk_level,
             requires_confirmation=action.requires_confirmation,
             destructive=action.risk_level == "high",
@@ -164,10 +185,14 @@ class GhostHandsOrchestrator:
             f"Task {task.id} failed ({result.message}); decision: {decision}",
             action_id=action.id,
         )
-        if decision == "retry" and attempt <= action.max_retries:
-            self.recovery.record_failure(task.id, action.type, result.message)
+        if decision == "retry" and record.attempts <= action.max_retries:
+            delay = self.recovery.backoff_seconds(record.attempts)
+            if delay > 0:
+                time.sleep(delay)
             self.task_manager.tasks()[task.id].status = "pending"
-        elif action.risk_level == "high" or action.requires_confirmation:
+            return True
+
+        if action.risk_level == "high" or action.requires_confirmation:
             self.history.add(
                 "safety",
                 "ask_user",
@@ -175,34 +200,74 @@ class GhostHandsOrchestrator:
                 action_id=action.id,
             )
         self.task_manager.mark_failed(task.id)
+        return False
 
+    def _run_steps(
+        self,
+        on_step: Callable[[str], None] | None,
+        on_progress: Callable[[int, int, Action, str], None] | None = None,
+    ) -> tuple[bool, str]:
+        """Run every ready task. Returns (finished_without_failure, message)."""
+        max_steps = max(1, CONFIG.safety.max_actions)
+        steps_run = 0
+        while steps_run < max_steps:
+            if self._stop_requested or self._wait_if_paused():
+                self.history.add("orchestrator", "stopped", "Stop requested by user")
+                self.fsm.reset("STOPPED")
+                if on_step:
+                    on_step("Stopped by user")
+                return False, "Stopped by user"
+
+            step = self.execute_next()
+            if step is None:
+                return True, "All steps executed."
+            steps_run += 1
+            status = "ok" if step.ok else ("retry" if step.retrying else "failed")
+            if on_step:
+                label = {"ok": "ok", "retry": "failed, retrying", "failed": "failed"}[status]
+                on_step(f"{step.task_id}: {step.action.type} -> {label}")
+            if on_progress and self.memory.plan is not None:
+                on_progress(int(step.task_id[1:]), len(self.memory.plan.actions), step.action, status)
+            if not step.ok and not step.retrying:
+                self.recover()
+                self.fsm.reset("FAILED")
+                return False, f"Step {step.task_id} failed: {step.message}"
+
+        self.history.add("safety", "limit", f"Action limit reached ({max_steps})")
+        self.fsm.reset("FAILED")
+        return False, f"Action limit reached ({max_steps})."
+
+    # ----------------------------------------------------------- verification
     def verify_last(self) -> bool:
+        """Generic verification: the last executed step must have succeeded."""
         last = self.memory.last_result()
-        if last is None or not self.fsm.can_transition("VERIFYING"):
+        if last is None:
             return False
-        self.fsm.transition("VERIFYING")
-
+        if self.fsm.current != "VERIFYING" and not self.fsm.transition("VERIFYING"):
+            return False
         ok = last.ok
-        if last.action.type == "type_text":
-            text = last.action.params.get("text", "")
-            out_path = RUNS_DIR / "ghosthands_demo.txt"
-            verification = verify_file_contains(out_path, text)
-            ok = verification.ok
-            self.history.add(
-                "verify_file",
-                "success" if ok else "failed",
-                verification.message,
-                path=str(out_path),
-            )
-
         self.history.add(
-            "verify", "success" if ok else "failed", f"Last step {last.task_id}", action_id=last.action.id
+            "verify",
+            "success" if ok else "failed",
+            f"Last step {last.task_id}",
+            action_id=last.action.id,
         )
-        if ok:
-            self.fsm.transition("COMPLETED")
-        else:
-            self.fsm.transition("FAILED")
+        self.fsm.transition("COMPLETED" if ok else "FAILED")
         return ok
+
+    def verify_saved_file(self, path: Path, expected_text: str) -> bool:
+        """Confirm on disk that the saved file contains the typed text."""
+        if self.fsm.current != "VERIFYING" and not self.fsm.transition("VERIFYING"):
+            return False
+        verification = wait_for_file_contains(path, expected_text, timeout_s=self.verify_timeout_s)
+        self.history.add(
+            "verify_file",
+            "success" if verification.ok else "failed",
+            verification.message,
+            path=str(path),
+        )
+        self.fsm.transition("COMPLETED" if verification.ok else "FAILED")
+        return verification.ok
 
     def recover(self) -> bool:
         if not self.fsm.can_transition("RECOVERING"):
@@ -218,59 +283,109 @@ class GhostHandsOrchestrator:
             )
             recovered = True
 
-        if recovered:
-            self.fsm.transition("OBSERVING")
-        else:
-            self.fsm.transition("IDLE")
+        self.fsm.transition("OBSERVING" if recovered else "IDLE")
         return recovered
 
+    # ------------------------------------------------------------------ runs
     def run_notepad_demo(
         self,
         text: str = "Hello from GhostHands",
         on_step: Callable[[str], None] | None = None,
     ) -> DemoResult:
-        self._stop_requested = False
-        self._paused = False
+        """Open Notepad, type `text`, save to runs/, verify the file, close Notepad."""
+        self._begin_run()
         ensure_runtime_dirs()
-        out_path = RUNS_DIR / "ghosthands_demo.txt"
+        out_path = RUNS_DIR / DEFAULT_SAVE_NAME
         if out_path.exists():
             try:
                 out_path.unlink()
-            except Exception:
-                pass
+            except OSError as exc:
+                return DemoResult(False, f"Cannot overwrite old demo file: {exc}", out_path)
 
-        plan = self.plan_instruction(f"Open Notepad, type '{text}', save the file, and verify it.")
-        if plan is None:
-            return DemoResult(ok=False, message="Could not plan the requested task.", output_path=out_path)
-
-        max_steps = 50
-        steps_run = 0
-        while steps_run < max_steps:
-            if self._stop_requested or self._wait_if_paused():
-                self.history.add("orchestrator", "stopped", "Stop requested by user")
-                if on_step:
-                    on_step("Stopped by user")
-                return DemoResult(ok=False, message="Stopped by user", output_path=out_path)
-
-            step = self.execute_next()
-            steps_run += 1
-            if step is None:
-                break
-            if on_step:
-                on_step(f"{step.task_id}: {step.action.type} -> {'ok' if step.ok else 'failed'}")
-            if not step.ok:
-                self.recover()
-                return DemoResult(
-                    ok=False, message=f"Step {step.task_id} failed: {step.message}", output_path=out_path
-                )
-
-        self.verify_last()
-        ok = self.memory.summary()["failures"] == 0
-
-        self.executor.execute(Action(id="cleanup", type="hotkey", target={}, params={"keys": ["alt", "f4"]}))
-        time.sleep(0.5)
-        self.executor.execute(Action(id="cleanup2", type="hotkey", target={}, params={"keys": ["alt", "n"]}))
-
-        return DemoResult(
-            ok=ok, message="Demo completed successfully." if ok else "Demo completed with failures.", output_path=out_path
+        plan = build_notepad_plan(
+            text,
+            out_path,
+            goal=f"Open Notepad, type '{text}', save the file, and verify it.",
         )
+        self.load_plan(plan)
+
+        finished, message = self._run_steps(on_step)
+        if not finished:
+            return DemoResult(ok=False, message=message, output_path=out_path)
+
+        verified = self.verify_saved_file(out_path, text)
+        if not verified:
+            # Leave Notepad open so the user can see what went wrong.
+            return DemoResult(
+                ok=False,
+                message="Saved file could not be verified (see the activity log).",
+                output_path=out_path,
+            )
+
+        self._close_notepad(out_path.name)
+        return DemoResult(ok=True, message="Demo completed successfully.", output_path=out_path)
+
+    def run_instruction(
+        self,
+        instruction: str,
+        on_step: Callable[[str], None] | None = None,
+        confirm: Callable[[ActionPlan], bool] | None = None,
+        on_plan: Callable[[ActionPlan, str], None] | None = None,
+        on_progress: Callable[[int, int, Action, str], None] | None = None,
+    ) -> DemoResult:
+        """Understand any instruction (offline skills, then LLM), execute and verify it."""
+        plan, skill, source = self.plan_instruction(instruction)
+
+        if plan is None and skill is not None:  # reply-only skill (time, date...)
+            self.fsm.reset("IDLE")
+            self.history.add("skill", "success", skill.reply)
+            return DemoResult(True, skill.reply, reply=skill.reply)
+
+        if plan is None:
+            hint = getattr(self.provider, "last_error", "")
+            msg = (
+                "I did not understand that command. Try: 'open notepad and write hello', "
+                "'search google for ...', 'calculate 12*7', 'take a screenshot', "
+                "'open youtube'. For free-form requests, add an API key in Settings."
+            )
+            return DemoResult(False, f"{msg} {hint}".strip())
+
+        if on_plan:
+            on_plan(plan, source)
+
+        risky = any(a.risk_level == "high" or a.requires_confirmation for a in plan.actions)
+        llm_plan = source == "llm" and CONFIG.safety.require_confirm_destructive
+        if (risky or llm_plan) and confirm is not None and not confirm(plan):
+            self.fsm.reset("IDLE")
+            self.history.add("safety", "cancelled", "User declined the plan")
+            return DemoResult(False, "Cancelled: plan not approved.")
+
+        finished, message = self._run_steps(on_step, on_progress)
+        if not finished:
+            return DemoResult(False, message)
+
+        if skill is not None and skill.verify is not None:
+            path, expected = skill.verify
+            if not self.verify_saved_file(path, expected):
+                return DemoResult(False, "Saved file could not be verified (see the log).", path)
+            if skill.cleanup_title:
+                self._close_notepad(skill.cleanup_title)
+            return DemoResult(True, skill.reply or "Done.", path, reply=skill.reply)
+
+        ok = self.verify_last()
+        if not ok:
+            return DemoResult(False, "Task finished but verification failed.")
+        return DemoResult(True, skill.reply if skill and skill.reply else "Task completed.", reply=skill.reply if skill else "")
+
+    def _close_notepad(self, window_title: str) -> None:
+        """Close the saved demo window. Only sends Alt+F4 if that exact window has focus."""
+        focus = self.executor.execute(
+            Action(id="cleanup_focus", type="focus_window", target={"title": window_title}, timeout_s=5)
+        )
+        if not focus.ok:
+            self.history.add("cleanup", "skipped", "Demo window not found; left open")
+            return
+        self.executor.execute(
+            Action(id="cleanup_close", type="hotkey", params={"keys": ["alt", "f4"]})
+        )
+        self.history.add("cleanup", "success", "Closed demo Notepad window")

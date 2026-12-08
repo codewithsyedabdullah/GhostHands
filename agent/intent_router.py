@@ -1,12 +1,11 @@
-﻿"""Simple rule-based intent router for Phase 1.
-
-This converts natural/voice instructions into supported demo actions.
-In later phases, the AI planner will replace/extend this.
-"""
+"""Intent router: quick check whether an instruction is understood offline."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
+
+from agent.skills import parse_skills
 
 
 @dataclass
@@ -17,32 +16,23 @@ class Intent:
     reason: str = ""
 
 
-def parse_instruction(text: str) -> Intent:
-    t = (text or "").strip().lower()
+def parse_instruction(text: str, llm_available: bool = False) -> Intent:
+    t = (text or "").strip()
     if not t:
         return Intent(name="empty", text=text, supported=False, reason="Empty instruction.")
 
-    notepad_keywords = ["notepad", "hello from ghosthands", "ghosthands"]
-    type_keywords = ["type", "write", "open", "save", "demo"]
-    if any(k in t for k in notepad_keywords) and any(k in t for k in type_keywords):
-        return Intent(
-            name="notepad_demo",
-            text=text,
-            supported=True,
-            reason="Matched Notepad demo instruction.",
-        )
+    parsed = parse_skills(t, Path("runs"))
+    if parsed is not None:
+        skill, _ = parsed
+        name = "notepad_demo" if skill.name == "notepad_write" else skill.name
+        return Intent(name=name, text=text, supported=True, reason=f"Matched skill: {skill.name}.")
 
-    if "notepad" in t:
-        return Intent(
-            name="notepad_demo",
-            text=text,
-            supported=True,
-            reason="Matched Notepad instruction.",
-        )
+    if llm_available:
+        return Intent(name="llm", text=text, supported=True, reason="Will be planned by the LLM.")
 
     return Intent(
         name="unknown",
         text=text,
         supported=False,
-        reason="No supported automation flow matched yet. AI planner will handle this in a later phase.",
+        reason="Not understood offline. Add an API key in Settings for free-form commands.",
     )

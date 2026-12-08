@@ -7,6 +7,7 @@ and State Machine DSA primitives.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from agent.action_schema import Action, ActionPlan, validate_action
 from algorithms.graph import Graph
@@ -120,7 +121,69 @@ class TaskPlanner:
         }
 
 
-def plan_from_instruction(instruction: str) -> ActionPlan | None:
+DEFAULT_DEMO_TEXT = "Hello from GhostHands"
+DEFAULT_SAVE_NAME = "ghosthands_demo.txt"
+
+_QUOTE_PAIRS = (('"', '"'), ("'", "'"), ("\u201c", "\u201d"), ("\u2018", "\u2019"))
+
+
+def extract_quoted_text(instruction: str, default: str = DEFAULT_DEMO_TEXT) -> str:
+    """Return the first quoted phrase in the instruction, or `default`.
+
+    "Open Notepad, type 'Hello world', save it" -> "Hello world"
+    """
+    text = instruction or ""
+    best: tuple[int, str] | None = None
+    for open_q, close_q in _QUOTE_PAIRS:
+        start = text.find(open_q)
+        while start != -1:
+            # An apostrophe inside a word (don't) is not an opening quote.
+            if open_q == "'" and start > 0 and text[start - 1].isalnum():
+                start = text.find(open_q, start + 1)
+                continue
+            end = text.find(close_q, start + 1)
+            while end != -1 and close_q == "'" and end + 1 < len(text) and text[end + 1].isalnum():
+                end = text.find(close_q, end + 1)
+            if end != -1:
+                phrase = text[start + 1 : end].strip()
+                if phrase and (best is None or start < best[0]):
+                    best = (start, phrase)
+            break
+    return best[1] if best else default
+
+
+def build_notepad_plan(
+    text: str = DEFAULT_DEMO_TEXT,
+    save_path: Path | str | None = None,
+    goal: str | None = None,
+) -> ActionPlan:
+    """Plan for the Phase 1 demo: open Notepad, type text, save to `save_path`.
+
+    The plan ends after the save dialog is confirmed; the orchestrator then
+    verifies the file on disk (the agent never assumes the save worked).
+    """
+    actions = [
+        Action(id="a0", type="launch_app", target={"name": "notepad.exe"}),
+        Action(id="a1", type="wait", params={"seconds": 1.5}),
+        Action(id="a2", type="focus_window", target={"title": "Notepad"}, timeout_s=15),
+        Action(id="a3", type="hotkey", params={"keys": ["ctrl", "n"]}),
+        Action(id="a4", type="wait", params={"seconds": 0.8}),
+        Action(id="a5", type="type_text", params={"text": text, "interval": 0.02}),
+    ]
+    if save_path is not None:
+        actions += [
+            Action(id="a6", type="hotkey", params={"keys": ["ctrl", "s"]}),
+            Action(id="a7", type="wait", params={"seconds": 1.5}),
+            Action(id="a8", type="type_text", params={"text": str(save_path), "interval": 0.01}),
+            Action(id="a9", type="hotkey", params={"keys": ["enter"]}),
+            Action(id="a10", type="wait", params={"seconds": 1.0}),
+        ]
+    validated = [validate_action(a.model_dump()) for a in actions]
+    return ActionPlan(goal=goal or f"Open Notepad and write {text!r}", actions=validated)
+
+
+def plan_from_instruction(instruction: str, save_path: Path | str | None = None) -> ActionPlan | None:
+    """Offline rule-based planner (used when no LLM is configured)."""
     t = (instruction or "").strip().lower()
     if not t:
         return None
@@ -132,15 +195,5 @@ def plan_from_instruction(instruction: str) -> ActionPlan | None:
     if not any(k in t for k in action_kw):
         return None
 
-    text = "Hello from GhostHands"
-    actions = [
-        Action(id="a0", type="launch_app", target={"name": "notepad.exe"}, params={}),
-        Action(id="a1", type="wait", target={}, params={"seconds": 1.5}),
-        Action(id="a2", type="focus_window", target={"title": "Notepad"}, params={}, timeout_s=15),
-        Action(id="a3", type="hotkey", target={}, params={"keys": ["ctrl", "n"]}),
-        Action(id="a4", type="wait", target={}, params={"seconds": 0.8}),
-        Action(id="a5", type="type_text", target={}, params={"text": text, "interval": 0.02}),
-        Action(id="a6", type="hotkey", target={}, params={"keys": ["ctrl", "s"]}),
-    ]
-    validated = [validate_action(a.model_dump()) for a in actions]
-    return ActionPlan(goal=instruction, actions=validated)
+    text = extract_quoted_text(instruction)
+    return build_notepad_plan(text, save_path, goal=instruction)

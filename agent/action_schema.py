@@ -19,6 +19,9 @@ ActionType = Literal[
     "wait",
     "capture",
     "read_text",
+    "open_url",
+    "write_file",
+    "press_key",
 ]
 
 

@@ -15,6 +15,7 @@ class StepResult:
     ok: bool
     message: str
     evidence: dict[str, Any] = field(default_factory=dict)
+    retrying: bool = False
 
 
 @dataclass

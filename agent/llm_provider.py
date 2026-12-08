@@ -1,4 +1,4 @@
-"""LLM provider abstraction for GhostHands (Teammate A).
+﻿"""LLM provider abstraction for GhostHands.
 
 No tokens are hardcoded or stored. API keys are read from environment
 variables only and never logged or committed.
@@ -6,75 +6,162 @@ variables only and never logged or committed.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 from abc import ABC, abstractmethod
 
 from agent.action_schema import ActionPlan
 
+MAX_PLAN_ACTIONS = 80
+
+SYSTEM_PROMPT = """You are GhostHands, a smart Windows desktop automation agent.
+You control the real desktop through validated JSON actions only.
+Convert the user's instruction into ONE JSON object and reply with JSON only
+(no markdown, no commentary):
+
+{"goal": "<short goal>",
+ "actions": [{"id": "a0", "type": "<type>", "target": {}, "params": {},
+              "risk_level": "low|medium|high", "requires_confirmation": false}]}
+
+Allowed action types and their fields:
+- launch_app:   target {"name": "chrome"} or {"name": "notepad.exe"} (can also include params {"args": ["url"]})
+- focus_window: target {"title": "<part of window title>"}
+- type_text:    params {"text": "<text>"}
+- hotkey:       params {"keys": ["ctrl","l"], "repeat": 1}
+- press_key:    params {"key": "enter", "repeat": 1}
+- click:        target {"x": 100, "y": 200} params {"button":"left","clicks":1}
+- scroll:       params {"amount": -800}  (negative = down, positive = up)
+- wait:         params {"seconds": 1.0}
+- capture:      params {"name": "shot.png"}
+- read_text:    params {"path": "<file path>"}
+- open_url:     target {"url": "https://..."}   (http/https/file)
+- write_file:   params {"path": "<file path>", "content": "<text>"}
+
+Planning rules:
+- ids must be unique ("a0", "a1", ...).
+- Insert waits after launching apps / opening pages (1-3s as needed).
+- Prefer real browser actions for web tasks.
+- For "search on google/chrome": launch chrome/open_url to https://www.google.com/search?q=..., wait, then you may scroll.
+- For "open top N links": open each URL in a new tab by using launch_app chrome with args [url] OR open_url then ctrl+t is not needed; prefer launching/opening each URL directly.
+- For "show me results" include a write_file action to a .txt summary path when useful.
+- You may use capture to take screenshots.
+- Never output shell commands, code, or destructive actions unless explicitly requested.
+- Mark destructive actions (delete/send/submit/purchase) as risk_level "high" and requires_confirmation true.
+- Be practical: produce a complete, executable plan.
+"""
+
+
+def resolve_model(base_url: str, model: str) -> str:
+    """Swap an OpenAI-only default model for a sensible one on hosts that lack it."""
+    if "groq.com" in base_url and (not model or model.startswith(("gpt-", "o1", "o3"))):
+        return "llama-3.3-70b-versatile"
+    return model
+
+
+def resolve_stt_model(base_url: str, model: str) -> str:
+    if "groq.com" in base_url and (not model or model == "whisper-1"):
+        return "whisper-large-v3-turbo"
+    return model or "whisper-1"
+
+
+def http_error_detail(exc: Exception) -> str:
+    """Pull the provider's own error message out of an HTTP error (never includes the key)."""
+    response = getattr(exc, "response", None)
+    if response is None:
+        return str(exc)
+    try:
+        body = response.json()
+        err = body.get("error", body)
+        message = err.get("message") if isinstance(err, dict) else str(err)
+    except Exception:  # noqa: BLE001
+        message = (getattr(response, "text", "") or "")[:200]
+    return f"HTTP {getattr(response, 'status_code', '?')}: {message}"
+
 
 class LLMProvider(ABC):
+    last_error: str = ""
+
     @abstractmethod
-    def plan(self, instruction: str) -> ActionPlan | None:
-        ...
+    def plan(self, instruction: str) -> ActionPlan | None: ...
+
+
+def parse_plan_json(content: str) -> ActionPlan:
+    """Parse a model reply into a validated ActionPlan (tolerates ``` fences)."""
+    text = (content or "").strip()
+    fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
+    if fenced:
+        text = fenced.group(1).strip()
+    if not text.startswith("{"):
+        start, end = text.find("{"), text.rfind("}")
+        if start != -1 and end > start:
+            text = text[start : end + 1]
+    plan = ActionPlan.model_validate(json.loads(text))
+    if not plan.actions:
+        raise ValueError("plan has no actions")
+    if len(plan.actions) > MAX_PLAN_ACTIONS:
+        raise ValueError(f"plan has too many actions ({len(plan.actions)} > {MAX_PLAN_ACTIONS})")
+    ids = [a.id for a in plan.actions]
+    if len(set(ids)) != len(ids):
+        raise ValueError("plan has duplicate action ids")
+    return plan
 
 
 class OpenAIProvider(LLMProvider):
     def __init__(
         self,
-        model: str = "gpt-4o-mini",
+        model: str | None = None,
         api_key: str | None = None,
         base_url: str | None = None,
-        timeout_seconds: int = 60,
+        timeout_seconds: int | None = None,
     ) -> None:
-        self.model = model
         self.api_key = api_key or os.getenv("LLM_API_KEY", "")
-        self.base_url = base_url or os.getenv("LLM_BASE_URL", "")
-        self.timeout_seconds = timeout_seconds
+        self.base_url = (base_url or os.getenv("LLM_BASE_URL", "") or "https://api.openai.com/v1").rstrip("/")
+        self.model = resolve_model(self.base_url, model or os.getenv("LLM_MODEL", "gpt-4o-mini"))
+        self.timeout_seconds = timeout_seconds or int(os.getenv("LLM_TIMEOUT_SECONDS", "90"))
+        self.last_error = ""
 
     def plan(self, instruction: str) -> ActionPlan | None:
+        self.last_error = ""
         if not self.api_key:
+            self.last_error = "LLM_API_KEY is not set; using the offline planner."
             return None
         try:
-            from openai import OpenAI  # type: ignore
+            import requests
 
-            client = OpenAI(
-                api_key=self.api_key,
-                base_url=self.base_url or None,
+            resp = requests.post(
+                f"{self.base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json={
+                    "model": self.model,
+                    "temperature": 0.1,
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": instruction},
+                    ],
+                },
                 timeout=self.timeout_seconds,
             )
-            system = (
-                "You are GhostHands, a Windows desktop automation agent. "
-                "Convert the user's instruction into a JSON ActionPlan: a goal "
-                "plus a list of validated actions. Allowed action types: "
-                "launch_app, focus_window, click, type_text, hotkey, scroll, "
-                "wait, capture, read_text. Respond with JSON only."
-            )
-            resp = client.chat.completions.create(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": instruction},
-                ],
-                temperature=0.1,
-            )
-            content = resp.choices[0].message.content or ""
-            import json
-
-            data = json.loads(content)
-            return ActionPlan.model_validate(data)
-        except Exception:
+            resp.raise_for_status()
+            content = resp.json()["choices"][0]["message"]["content"] or ""
+            return parse_plan_json(content)
+        except Exception as exc:  # noqa: BLE001 - never leak the key; report type + message only
+            self.last_error = f"LLM planning failed ({self.model}): {http_error_detail(exc)}"
             return None
 
 
 class MockProvider(LLMProvider):
-    def plan(self, instruction: str) -> ActionPlan | None:
-        from agent.planner import plan_from_instruction
+    """Offline rule-based planner (no network, no API key)."""
 
-        return plan_from_instruction(instruction)
+    def plan(self, instruction: str) -> ActionPlan | None:
+        from agent.planner import DEFAULT_SAVE_NAME, plan_from_instruction
+        from config import RUNS_DIR
+
+        return plan_from_instruction(instruction, RUNS_DIR / DEFAULT_SAVE_NAME)
 
 
 def build_provider(provider_name: str | None = None) -> LLMProvider:
     name = (provider_name or os.getenv("LLM_PROVIDER", "mock")).lower()
-    if name == "openai":
+    if name in ("openai", "openai_compatible"):
         return OpenAIProvider()
     return MockProvider()
