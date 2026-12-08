@@ -1,4 +1,4 @@
-﻿"""Keyboard control for GhostHands.
+"""Keyboard control for GhostHands.
 
 Wraps PyAutoGUI when available. Functions are mockable in tests.
 """

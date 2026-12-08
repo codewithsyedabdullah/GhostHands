@@ -1,4 +1,4 @@
-﻿"""Mouse control for GhostHands (PyAutoGUI wrapper)."""
+"""Mouse control for GhostHands (PyAutoGUI wrapper)."""
 
 from __future__ import annotations
 

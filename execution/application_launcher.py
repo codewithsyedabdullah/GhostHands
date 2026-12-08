@@ -1,7 +1,8 @@
-﻿"""Launch Windows applications for GhostHands."""
+"""Launch Windows applications for GhostHands."""
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import time
@@ -30,5 +31,15 @@ def launch_application(name: str, args: list[str] | None = None, wait_seconds: f
         proc = subprocess.Popen([executable, *args])  # noqa: S603
         time.sleep(wait_seconds)
         return LaunchResult(ok=True, message=f"Launched {name}", pid=proc.pid, process=proc)
+    except FileNotFoundError as exc:
+        # Windows "App Paths" apps (chrome, winword...) are not on PATH; ShellExecute finds them.
+        if hasattr(os, "startfile"):
+            try:
+                os.startfile(name, arguments=" ".join(args))  # type: ignore[attr-defined]  # noqa: S606
+                time.sleep(wait_seconds)
+                return LaunchResult(ok=True, message=f"Launched {name}")
+            except Exception as exc2:  # noqa: BLE001
+                return LaunchResult(ok=False, message=f"Failed to launch {name}: {exc2}")
+        return LaunchResult(ok=False, message=f"Failed to launch {name}: {exc}")
     except Exception as exc:  # noqa: BLE001
         return LaunchResult(ok=False, message=f"Failed to launch {name}: {exc}")

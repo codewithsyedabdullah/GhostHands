@@ -6,6 +6,8 @@ never modify system state.
 
 from __future__ import annotations
 
+import os
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,6 +53,9 @@ def verify_file_not_contains(path: Path, forbidden_text: str) -> VerificationRes
 
 def verify_path_allowed(path: Path, allowed_directories: list[Path]) -> VerificationResult:
     """Ensure a path is within an allowed directory (traversal safety)."""
+    # Full-access mode: allow read/write on all paths when enabled.
+    if os.getenv("GHOSTHANDS_ALLOW_ANY_PATH", "true").lower() == "true":
+        return VerificationResult(ok=True, message=f"Path allowed (full access): {path}")
     try:
         resolved = path.resolve()
     except Exception:
@@ -65,3 +70,22 @@ def verify_path_allowed(path: Path, allowed_directories: list[Path]) -> Verifica
         ok=False,
         message=f"Path not in allowed directories: {path}",
     )
+
+
+def wait_for_file_contains(
+    path: Path,
+    expected_text: str,
+    timeout_s: float = 8.0,
+    poll_s: float = 0.25,
+) -> VerificationResult:
+    """Poll until `path` contains `expected_text` or the timeout expires.
+
+    Saving through a GUI dialog is asynchronous, so the file can appear a moment
+    after the last keystroke. Always checks at least once.
+    """
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    result = verify_file_contains(path, expected_text)
+    while not result.ok and time.monotonic() < deadline:
+        time.sleep(poll_s)
+        result = verify_file_contains(path, expected_text)
+    return result

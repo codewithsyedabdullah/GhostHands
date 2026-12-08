@@ -1,4 +1,4 @@
-﻿"""Screen capture utilities using MSS."""
+"""Screen capture utilities using MSS."""
 
 from __future__ import annotations
 

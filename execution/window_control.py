@@ -1,4 +1,4 @@
-﻿"""Window control helpers (Windows-focused)."""
+"""Window control helpers (Windows-focused)."""
 
 from __future__ import annotations
 
