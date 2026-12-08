@@ -123,6 +123,33 @@ class ActionExecutor:
                 path.write_text(content, encoding="utf-8")
                 return ActionResult(ok=True, message=f"Wrote {path.name}", evidence={"path": str(path)})
 
+            if action.type == "click_text":
+                text = str(action.params.get("text") or action.target.get("text") or "")
+                if not text:
+                    return ActionResult(ok=False, message="click_text requires a 'text' param")
+                from agent.web_actions import click_text_on_screen
+
+                res = click_text_on_screen(text)
+                return ActionResult(ok=bool(res.get("ok")), message=res.get("message", ""), evidence=res)
+
+            if action.type == "extract_web":
+                url = str(action.params.get("url") or action.target.get("url") or "")
+                if not url:
+                    return ActionResult(ok=False, message="extract_web requires a 'url' param")
+                from agent.web_actions import fetch_page, save_text
+
+                page = fetch_page(url)
+                content = f"URL: {page.url}\nTitle: {page.title}\n\n{page.text[:4000]}"
+                out_path = Path("runs") / "extracted_web.txt"
+                save_text(out_path, content)
+                links = "\n".join(f"- {link['text']} -> {link['url']}" for link in (page.links or [])[:10])
+                evidence = {"title": page.title, "text": content, "links": links, "url": page.url}
+                return ActionResult(
+                    ok=True,
+                    message=f"Extracted {page.url} ({len(page.text)} chars, {len(page.links)} links)",
+                    evidence=evidence,
+                )
+
             return ActionResult(ok=False, message=f"Unsupported action type: {action.type}")
         except Exception as exc:  # noqa: BLE001
             return ActionResult(ok=False, message=f"Action failed: {exc}")
