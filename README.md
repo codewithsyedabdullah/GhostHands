@@ -1,4 +1,4 @@
-# GhostHands
+﻿# GhostHands
 
 > An AI-powered desktop automation agent that understands natural-language instructions and operates a real Windows computer.
 
@@ -15,7 +15,7 @@ It is **not** a chatbot that tells you what to do - it performs the actions on y
 
 ## Core Pipeline
 
-**Observe → Understand → Plan → Execute → Verify → Recover**
+**Observe -> Understand -> Plan -> Execute -> Verify -> Recover**
 
 1. **Observe** - capture screenshot, detect windows/UI elements, read text (OCR), prefer Windows accessibility (UIA).
 2. **Understand** - interpret the user instruction in current screen context.
@@ -24,17 +24,16 @@ It is **not** a chatbot that tells you what to do - it performs the actions on y
 5. **Verify** - confirm the expected result happened (never assume a click worked).
 6. **Recover** - retry / re-observe / replan / ask user when something fails.
 
-## Features (planned / in progress)
+## Features / Milestones
 
-- [x] Project architecture & team work assignment (Phase 0)
-- [x] Phase 1 demo: open Notepad, type text, save file, verify content, show action history
-- [ ] Manual DSA engine (Graph, BFS, DFS, Priority Queue/Heap, FSM, Stack, A*) used in real agent flow
-- [ ] AI planner (LLM provider abstraction, structured JSON actions, validated execution)
-- [ ] Accessibility + OCR + visual grounding
-- [ ] Verification & recovery
-- [ ] Tkinter desktop dashboard (preview, logs, controls, settings)
-- [x] Voice input/output (free Windows speech recognition + TTS)
-- [x] Safety controls: pause/resume/stop, confirmations, limits, no arbitrary code execution
+- [x] **Milestone 0 - Research & Architecture** (docs, contracts, roadmap)
+- [x] **Milestone 1 - Desktop Automation Foundation** (Notepad demo, voice input, action logging)
+- [x] **Milestone 2 - DSA Engine** (manual Graph/BFS/DFS/Priority Queue/State Machine/Stack/A*)
+- [x] **Milestone 3 - AI Planner** (task planning, validated JSON actions, LLM provider abstraction, memory)
+- [x] **Milestone 4 - Advanced Perception** (window detection, accessibility traversal, OCR stub, element grounding)
+- [x] **Milestone 5 - Verification & Recovery** (post-action checks, retry/recovery policy, safety guardrails)
+- [x] **Milestone 6 - Desktop UI (Tkinter)** (dashboard, controls, logs, screenshot preview, voice controls)
+- [x] **Milestone 7 - Testing, CI, Docs & Release** (pytest, ruff, GitHub Actions, docs)
 
 ## Technology
 
@@ -42,7 +41,7 @@ It is **not** a chatbot that tells you what to do - it performs the actions on y
 - **Tkinter** - desktop UI
 - **PyAutoGUI / PyWinAuto / PyWin32** - Windows automation
 - **MSS + Pillow + OpenCV** - screenshots & visual processing
-- **RapidOCR (ONNX)** - OCR (lightweight, CPU-friendly)
+- **RapidOCR (ONNX)** - OCR (lightweight, CPU-friendly; optional/stub-safe)
 - **Pydantic / JSON schema validation** - safe action validation
 - **Pytest + Ruff** - tests and quality
 - **GitHub Actions** - CI
