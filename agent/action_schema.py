@@ -22,6 +22,8 @@ ActionType = Literal[
     "open_url",
     "write_file",
     "press_key",
+    "click_text",
+    "extract_web",
 ]
 
 
