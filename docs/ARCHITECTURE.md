@@ -22,13 +22,13 @@ flowchart TD
 
 ## Module boundaries
 
-- `interface/` — Tkinter UI only (no direct OS automation logic). Sends commands, renders events.
-- `agent/` — orchestration, planning, task management, memory, action schema, LLM provider abstraction.
-- `perception/` — screenshots, window detection, UIA tree, OCR, element grounding.
-- `execution/` — real desktop control primitives and action dispatcher (allowlisted).
-- `verification/` — postcondition checks and recovery decisions.
-- `algorithms/` — **manual DSA** used by agent (graph, BFS, DFS, heap PQ, FSM, stack, A*).
-- `storage/` — history and JSON persistence.
+- `interface/` - Tkinter UI only (no direct OS automation logic). Sends commands, renders events.
+- `agent/` - orchestration, planning, task management, memory, action schema, LLM provider abstraction.
+- `perception/` - screenshots, window detection, UIA tree, OCR, element grounding.
+- `execution/` - real desktop control primitives and action dispatcher (allowlisted).
+- `verification/` - postcondition checks and recovery decisions.
+- `algorithms/` - **manual DSA** used by agent (graph, BFS, DFS, heap PQ, FSM, stack, A*).
+- `storage/` - history and JSON persistence.
 
 ## Contracts (interfaces)
 
@@ -80,9 +80,9 @@ Produced by planner, consumed by executor:
 - Stack: action history / recovery undo path.
 - A*: bounded path/navigation search with heuristic.
 
-## Voice (optional extension)
-Voice input can be added as an interface-layer feature:
+## Voice (integrated)
+Voice is integrated as an interface-layer feature:
 - Push-to-talk button in Tkinter.
 - Speech-to-text engine (Windows SAPI / SpeechRecognition backend) converts audio -> text.
 - The resulting text goes through the same planner/validation pipeline (no special privileges).
-- Voice is optional and disabled by default; text input remains primary.
+- Voice is enabled by default (free Windows SAPI). Text input also remains available.
