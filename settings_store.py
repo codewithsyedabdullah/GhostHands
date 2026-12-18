@@ -16,6 +16,9 @@ class UserSettings:
     api_key: str = ""
     model: str = "gpt-4o-mini"
     whisper_model: str = "whisper-large-v3-turbo"
+    voice_sensitivity: str = "balanced"  # low | balanced | high
+    require_wake_word: bool = False
+    wake_word: str = "hey ghosthands"
     reply_voice: str = "Puck"
     live_vision: bool = True
     voice_language: str = "en"
