@@ -18,6 +18,8 @@ class GhostHandsApp(tk.Tk):
         self.minsize(1020, 680)
         self.configure(bg="#0b1220")
         self._listening = False
+        self._running = False
+        self._orchestrator = None
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -159,7 +161,7 @@ class GhostHandsApp(tk.Tk):
 
         self._log("Ready. GhostHands UI loaded.")
         self._log("Voice is enabled (free Windows speech recognition + TTS).")
-        self._log("Phase 1 automation demo wiring comes next.")
+        self._log("Tip: Run Task executes the Phase 1 Notepad demo on Windows.")
 
     def _section(self, parent: tk.Frame, title: str, subtitle: str) -> None:
         c = self.colors
@@ -192,16 +194,62 @@ class GhostHandsApp(tk.Tk):
         self.status_var.set(value)
 
     def _on_run(self) -> None:
-        self._set_status("PLANNING")
-        self._log("Run requested. Phase 1 automation demo will be wired next.")
+        if self._running:
+            return
+        task = self.task_input.get("1.0", "end").strip()
+        self._running = True
+        self._set_status("RUNNING")
+        self._log(f"Run requested: {task}")
         if CONFIG.voice.speak_responses:
-            threading.Thread(target=speak, args=("Run requested.",), daemon=True).start()
+            threading.Thread(target=speak, args=("Starting task.",), daemon=True).start()
+
+        def worker() -> None:
+            try:
+                from agent.orchestrator import GhostHandsOrchestrator
+
+                self._orchestrator = GhostHandsOrchestrator()
+                # Phase 1: safe demo flow for the Notepad instruction.
+                result = self._orchestrator.run_notepad_demo(text="Hello from GhostHands")
+                self.after(0, lambda: self._handle_run_result(result))
+            except Exception as exc:  # noqa: BLE001
+                msg = str(exc)
+                self.after(0, lambda m=msg: self._handle_run_error(m))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _handle_run_result(self, result) -> None:
+        self._running = False
+        if result.ok:
+            self._set_status("COMPLETED")
+            self._log(f"Success: {result.message}")
+            if result.output_path:
+                self._log(f"Output file: {result.output_path}")
+            if self._orchestrator:
+                for e in self._orchestrator.history.entries():
+                    self._log(f"[history] {e.action_type}: {e.status} - {e.message}")
+            if CONFIG.voice.speak_responses:
+                threading.Thread(target=speak, args=("Task completed successfully.",), daemon=True).start()
+        else:
+            self._set_status("FAILED")
+            self._log(f"Failed: {result.message}")
+            if self._orchestrator:
+                for e in self._orchestrator.history.entries():
+                    self._log(f"[history] {e.action_type}: {e.status} - {e.message}")
+            if CONFIG.voice.speak_responses:
+                threading.Thread(target=speak, args=("Task failed. Check the activity log.",), daemon=True).start()
+
+    def _handle_run_error(self, message: str) -> None:
+        self._running = False
+        self._set_status("FAILED")
+        self._log(f"Error: {message}")
 
     def _on_pause(self) -> None:
         self._set_status("PAUSED")
-        self._log("Pause requested.")
+        self._log("Pause requested. (Full pause/resume will be wired with step loop.)")
 
     def _on_stop(self) -> None:
+        if self._orchestrator:
+            self._orchestrator.request_stop()
         self._set_status("STOPPED")
         self._log("Stop requested.")
 
