@@ -84,9 +84,9 @@ class GhostHandsApp(tk.Tk):
 
         controls = tk.Frame(left, bg=c["panel"], padx=18, pady=8)
         controls.pack(fill="x")
-        self._btn(controls, "Run Task", self._on_run, c["accent"]).pack(side="left")
+        self._btn(controls, "Run Demo", self._on_run, c["accent"]).pack(side="left")
         self._btn(controls, "Speak Command", self._on_voice, c["accent2"], fg="#06231f").pack(side="left", padx=8)
-        self._btn(controls, "Pause", self._on_pause, "#334155").pack(side="left")
+        self._btn(controls, "Pause/Resume", self._on_pause, "#334155").pack(side="left")
         self._btn(controls, "Stop", self._on_stop, c["danger"]).pack(side="left", padx=8)
 
         self._section(left, "Activity Log", "Real-time execution history and system messages.")
@@ -161,7 +161,7 @@ class GhostHandsApp(tk.Tk):
 
         self._log("Ready. GhostHands UI loaded.")
         self._log("Voice is enabled (free Windows speech recognition + TTS).")
-        self._log("Tip: Run Task executes the Phase 1 Notepad demo on Windows.")
+        self._log("Tip: click 'Run Demo' for the Notepad end-to-end automation demo.")
 
     def _section(self, parent: tk.Frame, title: str, subtitle: str) -> None:
         c = self.colors
@@ -201,15 +201,17 @@ class GhostHandsApp(tk.Tk):
         self._set_status("RUNNING")
         self._log(f"Run requested: {task}")
         if CONFIG.voice.speak_responses:
-            threading.Thread(target=speak, args=("Starting task.",), daemon=True).start()
+            threading.Thread(target=speak, args=("Starting demo.",), daemon=True).start()
 
         def worker() -> None:
             try:
                 from agent.orchestrator import GhostHandsOrchestrator
 
                 self._orchestrator = GhostHandsOrchestrator()
-                # Phase 1: safe demo flow for the Notepad instruction.
-                result = self._orchestrator.run_notepad_demo(text="Hello from GhostHands")
+                result = self._orchestrator.run_notepad_demo(
+                    text="Hello from GhostHands",
+                    on_step=lambda msg: self.after(0, lambda m=msg: self._log(m)),
+                )
                 self.after(0, lambda: self._handle_run_result(result))
             except Exception as exc:  # noqa: BLE001
                 msg = str(exc)
@@ -244,13 +246,22 @@ class GhostHandsApp(tk.Tk):
         self._log(f"Error: {message}")
 
     def _on_pause(self) -> None:
-        self._set_status("PAUSED")
-        self._log("Pause requested. (Full pause/resume will be wired with step loop.)")
+        if not self._orchestrator:
+            self._log("No running task to pause.")
+            return
+        if self.status_var.get() == "PAUSED":
+            self._orchestrator.resume()
+            self._set_status("RUNNING")
+            self._log("Resumed.")
+        else:
+            self._orchestrator.pause()
+            self._set_status("PAUSED")
+            self._log("Paused.")
 
     def _on_stop(self) -> None:
         if self._orchestrator:
             self._orchestrator.request_stop()
-        self._set_status("STOPPED")
+        self._set_status("STOPPING")
         self._log("Stop requested.")
 
     def _on_speak_status(self) -> None:

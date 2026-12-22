@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,44 +26,100 @@ class GhostHandsOrchestrator:
         self.executor = ActionExecutor()
         self.history = ActionHistory()
         self._stop_requested = False
+        self._paused = False
 
     def request_stop(self) -> None:
         self._stop_requested = True
 
-    def run_notepad_demo(self, text: str = "Hello from GhostHands") -> DemoResult:
+    def pause(self) -> None:
+        self._paused = True
+
+    def resume(self) -> None:
+        self._paused = False
+
+    def _wait_if_paused(self) -> bool:
+        while self._paused and not self._stop_requested:
+            time.sleep(0.2)
+        return self._stop_requested
+
+    def run_notepad_demo(
+        self,
+        text: str = "Hello from GhostHands",
+        on_step: Callable[[str], None] | None = None,
+    ) -> DemoResult:
         """Phase 1 demo: open Notepad, type, save, verify."""
         self._stop_requested = False
+        self._paused = False
         ensure_runtime_dirs()
         out_path = RUNS_DIR / "ghosthands_demo.txt"
         if out_path.exists():
-            out_path.unlink()
+            try:
+                out_path.unlink()
+            except Exception:
+                pass
 
         steps = [
             Action(id="s1", type="launch_app", target={"name": "notepad.exe"}, params={}),
-            Action(id="s2", type="wait", target={}, params={"seconds": 1.2}),
-            Action(id="s3", type="focus_window", target={"title": "Notepad"}, params={}),
+            Action(id="s2", type="wait", target={}, params={"seconds": 1.5}),
+            Action(id="s3", type="focus_window", target={"title": "Notepad"}, params={}, timeout_s=10),
             Action(id="s4", type="type_text", target={}, params={"text": text, "interval": 0.02}),
-            Action(id="s5", type="hotkey", target={}, params={"keys": ["ctrl", "s"]}),
-            Action(id="s6", type="wait", target={}, params={"seconds": 1.0}),
-            Action(id="s7", type="type_text", target={}, params={"text": str(out_path), "interval": 0.01}),
-            Action(id="s8", type="hotkey", target={}, params={"keys": ["enter"]}),
-            Action(id="s9", type="wait", target={}, params={"seconds": 1.0}),
+            Action(id="s5", type="wait", target={}, params={"seconds": 0.3}),
+            Action(id="s6", type="hotkey", target={}, params={"keys": ["ctrl", "shift", "s"]}),
+            Action(id="s7", type="wait", target={}, params={"seconds": 1.2}),
+            Action(id="s8", type="type_text", target={}, params={"text": str(out_path), "interval": 0.01}),
+            Action(id="s9", type="wait", target={}, params={"seconds": 0.3}),
+            Action(id="s10", type="hotkey", target={}, params={"keys": ["alt", "s"]}),
+            Action(id="s11", type="wait", target={}, params={"seconds": 0.5}),
+            Action(id="s12", type="hotkey", target={}, params={"keys": ["enter"]}),
+            Action(id="s13", type="wait", target={}, params={"seconds": 1.2}),
         ]
 
         for action in steps:
-            if self._stop_requested:
+            if self._stop_requested or self._wait_if_paused():
                 self.history.add(action.type, "stopped", "Stop requested by user", action_id=action.id)
+                if on_step:
+                    on_step(f"Stopped at {action.id}")
                 return DemoResult(ok=False, message="Stopped by user", output_path=out_path)
+
+            if on_step:
+                on_step(f"Running {action.id}: {action.type}")
             result = self.executor.execute(action)
-            self.history.add(action.type, "success" if result.ok else "failed", result.message, action_id=action.id)
+            self.history.add(
+                action.type,
+                "success" if result.ok else "failed",
+                result.message,
+                action_id=action.id,
+            )
             if not result.ok:
+                # For focus_window, try to continue (Notepad may still be foreground)
+                if action.type == "focus_window":
+                    if on_step:
+                        on_step("Focus window failed, continuing anyway")
+                    continue
                 return DemoResult(ok=False, message=f"Step {action.id} failed: {result.message}", output_path=out_path)
+
+        # If Save As didn't create file (some systems use Ctrl+S differently), try Ctrl+S fallback
+        if not out_path.exists():
+            if on_step:
+                on_step("Fallback: trying Ctrl+S save flow")
+            fallback = [
+                Action(id="f1", type="hotkey", target={}, params={"keys": ["ctrl", "s"]}),
+                Action(id="f2", type="wait", target={}, params={"seconds": 1.0}),
+                Action(id="f3", type="type_text", target={}, params={"text": str(out_path), "interval": 0.01}),
+                Action(id="f4", type="hotkey", target={}, params={"keys": ["enter"]}),
+                Action(id="f5", type="wait", target={}, params={"seconds": 1.0}),
+            ]
+            for action in fallback:
+                if self._stop_requested:
+                    return DemoResult(ok=False, message="Stopped by user", output_path=out_path)
+                result = self.executor.execute(action)
+                self.history.add(action.type, "success" if result.ok else "failed", result.message, action_id=action.id)
 
         verification = verify_file_contains(out_path, text)
         self.history.add("verify_file", "success" if verification.ok else "failed", verification.message, path=str(out_path))
 
-        # Cleanup: try to close Notepad without saving prompt interference
-        self.executor.execute(Action(id="s10", type="hotkey", target={}, params={"keys": ["alt", "f4"]}))
-        self.history.add("hotkey", "success", "Requested Notepad close", action_id="s10")
+        # Cleanup: try to close Notepad
+        close = self.executor.execute(Action(id="s14", type="hotkey", target={}, params={"keys": ["alt", "f4"]}))
+        self.history.add("hotkey", "success" if close.ok else "failed", "Requested Notepad close", action_id="s14")
 
         return DemoResult(ok=verification.ok, message=verification.message, output_path=out_path)
