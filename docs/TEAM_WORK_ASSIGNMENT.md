@@ -1,4 +1,4 @@
-# GhostHands — Team Work Assignment
+# GhostHands - Team Work Assignment
 
 This file is the single source of truth for what each teammate owns.
 Read it before opening your first branch.
@@ -8,12 +8,12 @@ Read it before opening your first branch.
 | Person | GitHub | Role |
 |---|---|---|
 | **Owner (Syed Abdullah)** | `codewithsyedabdullah` | AI + DSA + Orchestration + Integration Lead (also handles owner-assigned work) |
-| **Teammate 2** | `Naqiii-ii` | Desktop Automation & Perception |
-| **Teammate 3** | `abdullahjamil-l` | UI + Verification/Recovery + Storage/Config + Testing/CI/Docs support |
+| **Teammate 2** | `Naqiii-ii` | UI + Verification/Recovery + Storage/Config + Testing/CI/Docs support (no DSA) |
+| **Teammate 3** | `abdullahjamil-l` | Desktop Automation & Perception |
 
 > **Important assignment rule (project decision):**
 > - **Owner does AI and DSA** (and any owner-assigned integration work).
-> - **Teammate 3 does NOT do DSA implementation.**
+> - **Teammate 2 does NOT do DSA implementation.**
 > - Remaining non-AI/non-DSA work is split between **Teammate 2 and Teammate 3**.
 > - The coding agent may implement code to assist, but ownership/milestones remain assigned this way for academic team tracking.
 
@@ -28,7 +28,7 @@ Read it before opening your first branch.
 
 ## Milestone ownership
 
-### Owner — `codewithsyedabdullah` (AI + DSA + Integration)
+### Owner - `codewithsyedabdullah` (AI + DSA + Integration)
 
 | Milestone | Modules / responsibility |
 |---|---|
@@ -40,7 +40,7 @@ Read it before opening your first branch.
 
 **Acceptance:** DSA is manual + tested + used in real flow; AI outputs validated JSON actions only.
 
-### Teammate 2 — `Naqiii-ii` (Desktop Automation & Perception)
+### Teammate 3 - `abdullahjamil-l` (Desktop Automation & Perception)
 
 | Milestone | Modules / responsibility |
 |---|---|
@@ -50,13 +50,13 @@ Read it before opening your first branch.
 
 **Acceptance:** real Windows actions work; UIA/OCR/grounding can locate targets; unit tests mock desktop APIs.
 
-### Teammate 3 — `abdullahjamil-l` (UI + Verification/Recovery + Storage/Tests/Docs) — NO DSA
+### Teammate 2 - `Naqiii-ii` (UI + Verification/Recovery + Storage/Tests/Docs) - NO DSA
 
 | Milestone | Modules / responsibility |
 |---|---|
 | **M1** | Tkinter app shell, activity log panel, stop button wiring, config loading |
 | **M5** | `verification/verifier.py`, `verification/recovery.py`, safety confirmations/limits integration |
-| **M6** | `interface/dashboard.py`, `task_input.py`, `controls.py`, `screenshot_panel.py`, `status_panel.py`, `settings_panel.py`, optional voice input button |
+| **M6** | `interface/dashboard.py`, `task_input.py`, `controls.py`, `screenshot_panel.py`, `status_panel.py`, `settings_panel.py`, integrated voice input/output |
 | **M7** | `storage/history.py`, `storage/json_store.py`, pytest/ruff/CI, docs, installation guide |
 
 **Acceptance:** UI is responsive and usable; verification catches failures; docs/tests/CI pass.
@@ -67,16 +67,16 @@ Read it before opening your first branch.
 |---|---|
 | `agent/` | Owner |
 | `algorithms/` | **Owner only (DSA)** |
-| `perception/` | Teammate 2 |
-| `execution/` | Teammate 2 |
-| `interface/` | Teammate 3 |
-| `verification/` | Teammate 3 |
-| `storage/` | Teammate 3 |
+| `perception/` | Teammate 3 |
+| `execution/` | Teammate 3 |
+| `interface/` | Teammate 2 |
+| `verification/` | Teammate 2 |
+| `storage/` | Teammate 2 |
 | `tests/test_graph.py`..`test_astar.py` | Owner |
-| `tests/test_execution.py` | Teammate 2 |
-| `tests/` (UI/verification/integration/CI support) | Teammate 3 |
+| `tests/test_execution.py` | Teammate 3 |
+| `tests/` (UI/verification/integration/CI support) | Teammate 2 |
 | `docs/DSA_EXPLANATION.md` | Owner |
-| other docs / CI | Teammate 3 (+ Owner review) |
+| other docs / CI | Teammate 2 (+ Owner review) |
 
 ## Branch naming
 
@@ -93,18 +93,23 @@ milestone/m1-notepad-demo
 
 ## Credential plan (when teammates are available)
 
-Support secure credential slots later:
+Supported credential slots (names only, for conversation context):
 - `OWNER_GITHUB_TOKEN`
 - `TEAMMATE_2_GITHUB_TOKEN`
 - `TEAMMATE_3_GITHUB_TOKEN`
 
-Rules:
-- Accept token via secure input only; never print/log/commit it.
-- Verify token account matches expected GitHub username.
-- Store securely (Windows Credential Manager / secure local config).
+Rules (strict):
+- Accept a token only when provided by the teammate in chat/secure input for an authorized GitHub operation.
+- Never print, log, commit, or write the token to any file (`.env`, JSON, DB, config, git history).
+- Never store tokens in Windows Credential Manager, git credential helpers, or any persistent storage.
+- Keep token in memory only for the shortest necessary duration, then discard references.
+- Do not configure Git credential helpers to remember tokens.
+- If authentication is needed again, request the token again.
+- Verify the authenticated account matches the expected GitHub username before use.
 - Configure Git author name/email separately (token != commit author).
 - No impersonation or unattributed commits.
 - If unavailable, continue with owner account.
+- If a credential is accidentally exposed, stop and notify owner; rotate/revoke per incident response (do not just hide it).
 
 ## Definition of done (for every milestone)
 

@@ -4,7 +4,7 @@
 - Windows 10/11
 - Python 3.11.x
 - Git
-- (Optional) Microphone + audio drivers for voice input
+- Microphone + audio drivers for voice input/output (Windows built-in SAPI)
 
 ## Setup
 
@@ -40,15 +40,16 @@ python -m pytest tests/ -v
 ruff check .
 ```
 
-## Voice input (optional)
+## Voice input/output (built-in, free)
 
-Voice is optional and disabled by default. Planned approach:
-- Use Windows speech recognition / SpeechRecognition backend for speech-to-text.
-- Push-to-talk button in UI sends recognized text into the same validated planning pipeline.
+Voice is integrated by default using Windows built-in speech APIs (free, local).
+- Speech-to-text uses Windows `System.Speech.Recognition`.
+- Text-to-speech uses Windows `System.Speech.Synthesis`.
 
-If you enable voice, install optional audio packages (see comments in `requirements.txt`) and set:
+Voice settings in `.env`:
 ```env
 GHOSTHANDS_VOICE_ENABLED=true
+GHOSTHANDS_VOICE_SPEAK_RESPONSES=true
 ```
 
 ## Troubleshooting

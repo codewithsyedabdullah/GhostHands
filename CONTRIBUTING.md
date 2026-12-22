@@ -58,9 +58,11 @@ ruff format .
 - Never execute arbitrary code produced by an LLM.
 - Validate every action before execution.
 - Do not log secrets/tokens/passwords.
+- Never store GitHub tokens in files, git config, credential helpers, or Windows Credential Manager.
+- Accept tokens only when needed, keep in memory for the active operation, then discard.
 - Mock desktop interactions in unit tests.
 - Add confirmation gates for destructive actions.
 
 ## Ownership
 
-See `docs/TEAM_WORK_ASSIGNMENT.md`. Owner handles AI + DSA. Teammate 3 does not implement DSA.
+See `docs/TEAM_WORK_ASSIGNMENT.md`. Owner handles AI + DSA. Teammate 2 does not implement DSA.
