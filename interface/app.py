@@ -197,11 +197,22 @@ class GhostHandsApp(tk.Tk):
         if self._running:
             return
         task = self.task_input.get("1.0", "end").strip()
+        from agent.intent_router import parse_instruction
+
+        intent = parse_instruction(task)
+        self._log(f"Run requested: {task}")
+        if not intent.supported:
+            self._set_status("IDLE")
+            self._log(f"Not supported yet: {intent.reason}")
+            if CONFIG.voice.speak_responses:
+                threading.Thread(target=speak, args=("That command is not supported yet.",), daemon=True).start()
+            return
+
         self._running = True
         self._set_status("RUNNING")
-        self._log(f"Run requested: {task}")
+        self._log(f"Intent: {intent.name} ({intent.reason})")
         if CONFIG.voice.speak_responses:
-            threading.Thread(target=speak, args=("Starting demo.",), daemon=True).start()
+            threading.Thread(target=speak, args=("Starting the Notepad demo now.",), daemon=True).start()
 
         def worker() -> None:
             try:
@@ -294,7 +305,9 @@ class GhostHandsApp(tk.Tk):
             self.task_input.insert("1.0", result.text)
             self._set_status("IDLE")
             self._log(f"Voice command recognized: {result.text}")
-            threading.Thread(target=speak, args=("Command captured.",), daemon=True).start()
+            threading.Thread(target=speak, args=("Command captured. Starting now.",), daemon=True).start()
+            # Auto-run after voice capture so users can speak and it executes.
+            self.after(300, self._on_run)
         else:
             self._set_status("IDLE")
             self._log(f"Voice input: {result.message}")
