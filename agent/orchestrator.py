@@ -60,18 +60,26 @@ class GhostHandsOrchestrator:
 
         steps = [
             Action(id="s1", type="launch_app", target={"name": "notepad.exe"}, params={}),
-            Action(id="s2", type="wait", target={}, params={"seconds": 1.5}),
+            Action(id="s2", type="wait", target={}, params={"seconds": 1.8}),
             Action(id="s3", type="focus_window", target={"title": "Notepad"}, params={}, timeout_s=10),
-            Action(id="s4", type="type_text", target={}, params={"text": text, "interval": 0.02}),
-            Action(id="s5", type="wait", target={}, params={"seconds": 0.3}),
-            Action(id="s6", type="hotkey", target={}, params={"keys": ["ctrl", "shift", "s"]}),
-            Action(id="s7", type="wait", target={}, params={"seconds": 1.2}),
-            Action(id="s8", type="type_text", target={}, params={"text": str(out_path), "interval": 0.01}),
-            Action(id="s9", type="wait", target={}, params={"seconds": 0.3}),
-            Action(id="s10", type="hotkey", target={}, params={"keys": ["alt", "s"]}),
-            Action(id="s11", type="wait", target={}, params={"seconds": 0.5}),
-            Action(id="s12", type="hotkey", target={}, params={"keys": ["enter"]}),
-            Action(id="s13", type="wait", target={}, params={"seconds": 1.2}),
+            Action(id="s4", type="wait", target={}, params={"seconds": 0.4}),
+            # Ensure a fresh document (avoids typing into an existing/recovered file)
+            Action(id="s5", type="hotkey", target={}, params={"keys": ["ctrl", "n"]}),
+            Action(id="s6", type="wait", target={}, params={"seconds": 0.8}),
+            Action(id="s7", type="type_text", target={}, params={"text": text, "interval": 0.02}),
+            Action(id="s8", type="wait", target={}, params={"seconds": 0.3}),
+            # Open Save As dialog (works for new untitled docs in classic/Win11 Notepad)
+            Action(id="s9", type="hotkey", target={}, params={"keys": ["ctrl", "s"]}),
+            Action(id="s10", type="wait", target={}, params={"seconds": 1.5}),
+            # Select existing filename text then type full path
+            Action(id="s11", type="hotkey", target={}, params={"keys": ["ctrl", "a"]}),
+            Action(id="s12", type="type_text", target={}, params={"text": str(out_path), "interval": 0.01}),
+            Action(id="s13", type="wait", target={}, params={"seconds": 0.3}),
+            Action(id="s14", type="hotkey", target={}, params={"keys": ["enter"]}),
+            Action(id="s15", type="wait", target={}, params={"seconds": 0.8}),
+            # If overwrite confirmation appears, confirm (safe because we target our own demo file)
+            Action(id="s16", type="hotkey", target={}, params={"keys": ["alt", "y"]}),
+            Action(id="s17", type="wait", target={}, params={"seconds": 1.2}),
         ]
 
         for action in steps:
@@ -91,23 +99,26 @@ class GhostHandsOrchestrator:
                 action_id=action.id,
             )
             if not result.ok:
-                # For focus_window, try to continue (Notepad may still be foreground)
+                # Focus may fail on some systems but Notepad can still be foreground.
                 if action.type == "focus_window":
                     if on_step:
-                        on_step("Focus window failed, continuing anyway")
+                        on_step("Focus window failed, continuing")
                     continue
                 return DemoResult(ok=False, message=f"Step {action.id} failed: {result.message}", output_path=out_path)
 
-        # If Save As didn't create file (some systems use Ctrl+S differently), try Ctrl+S fallback
+        # Fallback for environments where first save flow behaved differently.
         if not out_path.exists():
             if on_step:
-                on_step("Fallback: trying Ctrl+S save flow")
+                on_step("Fallback: retrying Save As flow")
             fallback = [
-                Action(id="f1", type="hotkey", target={}, params={"keys": ["ctrl", "s"]}),
-                Action(id="f2", type="wait", target={}, params={"seconds": 1.0}),
-                Action(id="f3", type="type_text", target={}, params={"text": str(out_path), "interval": 0.01}),
-                Action(id="f4", type="hotkey", target={}, params={"keys": ["enter"]}),
-                Action(id="f5", type="wait", target={}, params={"seconds": 1.0}),
+                Action(id="f1", type="hotkey", target={}, params={"keys": ["ctrl", "shift", "s"]}),
+                Action(id="f2", type="wait", target={}, params={"seconds": 1.2}),
+                Action(id="f3", type="hotkey", target={}, params={"keys": ["ctrl", "a"]}),
+                Action(id="f4", type="type_text", target={}, params={"text": str(out_path), "interval": 0.01}),
+                Action(id="f5", type="hotkey", target={}, params={"keys": ["enter"]}),
+                Action(id="f6", type="wait", target={}, params={"seconds": 0.8}),
+                Action(id="f7", type="hotkey", target={}, params={"keys": ["alt", "y"]}),
+                Action(id="f8", type="wait", target={}, params={"seconds": 1.0}),
             ]
             for action in fallback:
                 if self._stop_requested:
@@ -118,8 +129,13 @@ class GhostHandsOrchestrator:
         verification = verify_file_contains(out_path, text)
         self.history.add("verify_file", "success" if verification.ok else "failed", verification.message, path=str(out_path))
 
-        # Cleanup: try to close Notepad
-        close = self.executor.execute(Action(id="s14", type="hotkey", target={}, params={"keys": ["alt", "f4"]}))
-        self.history.add("hotkey", "success" if close.ok else "failed", "Requested Notepad close", action_id="s14")
+        # Cleanup: close Notepad. If save prompt appears due to timing, do not overwrite unexpectedly.
+        close = self.executor.execute(Action(id="s18", type="hotkey", target={}, params={"keys": ["alt", "f4"]}))
+        self.history.add("hotkey", "success" if close.ok else "failed", "Requested Notepad close", action_id="s18")
+        time.sleep(0.5)
+        # If "Do you want to save changes" prompt appears, choose Don't Save (Alt+N) for classic dialogs;
+        # on Win11 this may vary, but file is already verified.
+        self.executor.execute(Action(id="s19", type="hotkey", target={}, params={"keys": ["alt", "n"]}))
+        self.history.add("hotkey", "success", "Dismissed save prompt if present", action_id="s19")
 
         return DemoResult(ok=verification.ok, message=verification.message, output_path=out_path)
