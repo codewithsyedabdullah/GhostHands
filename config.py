@@ -1,4 +1,4 @@
-"""Central configuration for GhostHands.
+﻿"""Central configuration for GhostHands.
 
 Loads environment variables and defines safe defaults.
 No secrets are hardcoded.
@@ -49,8 +49,9 @@ class LLMConfig:
 
 @dataclass(slots=True)
 class VoiceConfig:
-    enabled: bool = os.getenv("GHOSTHANDS_VOICE_ENABLED", "false").lower() == "true"
+    enabled: bool = os.getenv("GHOSTHANDS_VOICE_ENABLED", "true").lower() == "true"
     engine: str = os.getenv("GHOSTHANDS_VOICE_ENGINE", "windows_sapi")
+    speak_responses: bool = os.getenv("GHOSTHANDS_VOICE_SPEAK_RESPONSES", "true").lower() == "true"
 
 
 @dataclass(slots=True)

@@ -2,13 +2,11 @@
 
 > An AI-powered desktop automation agent that understands natural-language instructions and operates a real Windows computer.
 
-> BSCS Academic Project — **Data Structures & Algorithms (DSA) + Artificial Intelligence (AI) + Desktop Automation**.
-
 ## What is GhostHands?
 
 GhostHands is a Python-only Windows desktop-use agent. It accepts natural-language instructions and controls the actual desktop by observing the screen, planning actions, executing them, verifying results, and recovering from failures.
 
-It is **not** a chatbot that tells you what to do — it performs the actions on your computer (with safety controls).
+It is **not** a chatbot that tells you what to do - it performs the actions on your computer (with safety controls).
 
 ### Example instructions
 - "Open Chrome and search for the latest AI research papers."
@@ -19,12 +17,12 @@ It is **not** a chatbot that tells you what to do — it performs the actions on
 
 **Observe → Understand → Plan → Execute → Verify → Recover**
 
-1. **Observe** — capture screenshot, detect windows/UI elements, read text (OCR), prefer Windows accessibility (UIA).
-2. **Understand** — interpret the user instruction in current screen context.
-3. **Plan** — break into dependent tasks and generate validated JSON actions.
-4. **Execute** — perform real Windows actions (UIA preferred, coordinates fallback).
-5. **Verify** — confirm the expected result happened (never assume a click worked).
-6. **Recover** — retry / re-observe / replan / ask user when something fails.
+1. **Observe** - capture screenshot, detect windows/UI elements, read text (OCR), prefer Windows accessibility (UIA).
+2. **Understand** - interpret the user instruction in current screen context.
+3. **Plan** - break into dependent tasks and generate validated JSON actions.
+4. **Execute** - perform real Windows actions (UIA preferred, coordinates fallback).
+5. **Verify** - confirm the expected result happened (never assume a click worked).
+6. **Recover** - retry / re-observe / replan / ask user when something fails.
 
 ## Features (planned / in progress)
 
@@ -35,19 +33,19 @@ It is **not** a chatbot that tells you what to do — it performs the actions on
 - [ ] Accessibility + OCR + visual grounding
 - [ ] Verification & recovery
 - [ ] Tkinter desktop dashboard (preview, logs, controls, settings)
-- [ ] Optional voice input (speech-to-text) for hands-free commands
+- [x] Voice input/output (free Windows speech recognition + TTS)
 - [ ] Safety controls: pause/resume/stop, confirmations, limits, no arbitrary code execution
 
 ## Technology
 
 - **Python 3.11+** (Windows 10/11)
-- **Tkinter** — desktop UI
-- **PyAutoGUI / PyWinAuto / PyWin32** — Windows automation
-- **MSS + Pillow + OpenCV** — screenshots & visual processing
-- **RapidOCR (ONNX)** — OCR (lightweight, CPU-friendly)
-- **Pydantic / JSON schema validation** — safe action validation
-- **Pytest + Ruff** — tests and quality
-- **GitHub Actions** — CI
+- **Tkinter** - desktop UI
+- **PyAutoGUI / PyWinAuto / PyWin32** - Windows automation
+- **MSS + Pillow + OpenCV** - screenshots & visual processing
+- **RapidOCR (ONNX)** - OCR (lightweight, CPU-friendly)
+- **Pydantic / JSON schema validation** - safe action validation
+- **Pytest + Ruff** - tests and quality
+- **GitHub Actions** - CI
 
 No arbitrary Python execution from LLM output. Every action is validated before execution.
 
@@ -92,8 +90,8 @@ See `docs/ARCHITECTURE.md` for the full module map and interface contracts.
 | Person | GitHub | Responsibility |
 |---|---|---|
 | **Owner** | `codewithsyedabdullah` | AI/LLM planner, agent orchestration, DSA engine, integration lead, releases |
-| **Teammate 2** | `Naqiii-ii` | Desktop automation & perception (UIA/OCR/grounding/controls) |
-| **Teammate 3** | `abdullahjamil-l` | UI, verification/recovery, storage/config, testing/CI/docs support (no DSA) |
+| **Teammate 2** | `Naqiii-ii` | UI, verification/recovery, storage/config, testing/CI/docs support (no DSA) |
+| **Teammate 3** | `abdullahjamil-l` | Desktop automation & perception (UIA/OCR/grounding/controls) |
 
 See `docs/TEAM_WORK_ASSIGNMENT.md` and `TODO.md` for the detailed milestone assignment.
 
@@ -108,4 +106,4 @@ GhostHands is designed to keep the user in control:
 
 ## License
 
-Academic/Educational use (see `LICENSE`). Reference projects are credited in `docs/REFERENCES_AND_LICENSES.md`.
+Released under the MIT License (see `LICENSE`). Reference projects are credited in `docs/REFERENCES_AND_LICENSES.md`.
