@@ -106,4 +106,4 @@ GhostHands is designed to keep the user in control:
 
 ## License
 
-Academic/Educational use (see `LICENSE`). Reference projects are credited in `docs/REFERENCES_AND_LICENSES.md`.
+Released under the MIT License (see `LICENSE`). Reference projects are credited in `docs/REFERENCES_AND_LICENSES.md`.
