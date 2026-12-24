@@ -23,12 +23,17 @@ class TestVoiceFiltering(unittest.TestCase):
         self.assertEqual(strip_wake_word("ghosthands open camera"), "open camera")
         self.assertEqual(strip_wake_word("hey ghost hands"), "")
         self.assertIsNone(strip_wake_word("Thanks for watching"))
+        self.assertEqual(strip_wake_word("Hey Ghost Hands, open notepad"), "open notepad")
+        self.assertEqual(strip_wake_word("Okay Ghosthands notepad"), "notepad")
+        self.assertEqual(strip_wake_word("OK ghost hands mute"), "mute")
+        self.assertIsNone(strip_wake_word("Okay let's go"))
+        self.assertIsNone(strip_wake_word("Your voice sounds great"))
 
     def test_sensitivity_thresholds_are_ordered(self) -> None:
         self.assertGreater(_VOICE_THRESHOLDS["low"], _VOICE_THRESHOLDS["balanced"])
         self.assertGreater(_VOICE_THRESHOLDS["balanced"], _VOICE_THRESHOLDS["high"])
         self.assertTrue(UserSettings().voice_sensitivity)
-        self.assertFalse(UserSettings().require_wake_word)
+        self.assertTrue(UserSettings().require_wake_word)
 
 
 if __name__ == "__main__":
