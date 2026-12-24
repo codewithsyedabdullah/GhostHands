@@ -876,7 +876,7 @@ class GhostHandsSettingsWindow(QWidget):
         wc_lay = QVBoxLayout(wake_card)
         wc_lay.setContentsMargins(14, 10, 14, 10)
         wc_lay.setSpacing(6)
-        self.wake_chk = QCheckBox('Require wake word (ignore TV / background speech)')
+        self.wake_chk = QCheckBox('Require wake word (recommended · ignore TV / background speech)')
         self.wake_chk.setChecked(bool(getattr(self.settings, "require_wake_word", False)))
         wc_lay.addWidget(self.wake_chk)
         wake_row = QHBoxLayout()

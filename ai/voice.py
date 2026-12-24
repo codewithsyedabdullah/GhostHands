@@ -224,8 +224,11 @@ def transcribe_wav(
 
 _HALLUCINATION_PHRASES = frozenset({
     "thanks for watching", "thank you for watching",
-    "bye bye", "bye-bye", "goodbye", "subscribe", "like and subscribe",
-    "no", "no no no", "uh", "um", "hmm", "you", "thank you",
+    "bye bye", "goodbye", "subscribe", "like and subscribe",
+    "no", "no no no", "uh", "uh huh", "um", "hmm", "mhm", "huh", "you", "thank you",
+    "okay", "ok", "yes", "yeah", "hi", "hello", "bye", "sorry", "wait", "what",
+    "okay let's go", "ok let's go", "okay lets go", "let's go",
+    "your voice sounds", "your voice sound",
 })
 
 
@@ -251,20 +254,29 @@ def clean_transcript(text: str) -> str:
 
 
 def strip_wake_word(text: str, wake_word: str = "hey ghosthands") -> str | None:
-    """Return the command after a wake word, or None if the wake word is absent."""
+    """Return the command after a wake word, tolerating common STT mishearings."""
     import re
 
     phrase = " ".join((wake_word or "hey ghosthands").lower().split())
-    variants = {phrase, phrase.replace("hey ", ""), "ghost hands", "hey ghost hands"}
+    core = phrase
+    for lead in ("hey ", "okay ", "ok ", "hi ", "yo "):
+        if core.startswith(lead):
+            core = core[len(lead):]
+            break
+    core_words = [w for w in re.findall(r"[a-z0-9]+", core) if w]
+    if core == "ghosthands":
+        core_pattern = r"ghost\s*hands?"
+    elif core_words:
+        core_pattern = r"\s*".join(re.escape(w) for w in core_words)
+    else:
+        core_pattern = re.escape(core or "ghosthands")
+
+    lead_pattern = r"(?:(?:hey|okay|ok|hi|yo)\s+)?"
+    pattern = r"\b" + lead_pattern + core_pattern + r"\b"
     clean = " ".join((text or "").split()).strip()
-    low = clean.lower()
-    for variant in sorted(variants, key=len, reverse=True):
-        if not variant:
-            continue
-        match = re.search(r"\b" + re.escape(variant) + r"\b", low)
-        if match:
-            rest = clean[match.end():].strip(" ,.:;!?-")
-            return rest or ""
+    match = re.search(pattern, clean.lower())
+    if match:
+        return clean[match.end():].strip(" ,.:;!?-") or ""
     return None
 
 
