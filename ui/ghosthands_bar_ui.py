@@ -20,7 +20,7 @@ import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QPoint, QPropertyAnimation, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QIcon,
@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFrame,
+    QGraphicsOpacityEffect,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -138,7 +139,15 @@ class GhostHandsLogoWidget(QWidget):
         if lp is not None:
             pm = QPixmap(str(lp))
             if not pm.isNull():
-                self._pixmap = pm
+                # Cache the scaled pixmap once so every repaint is a cheap blit.
+                dpr = self.devicePixelRatioF() or 1.0
+                self._pixmap = pm.scaled(
+                    int(size * dpr),
+                    int(size * dpr),
+                    Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                self._pixmap.setDevicePixelRatio(dpr)
         self.setFixedSize(size, size)
 
     def set_cut_color(self, hex_color: str) -> None:
@@ -179,10 +188,15 @@ class _OrbModeButton(QPushButton):
         self._drag_origin: QPoint | None = None
         self._window_origin: QPoint | None = None
         self._dragged = False
+        self._hovered = False
+        self._phase = 0.0
         self._click_timer = QTimer(self)
         self._click_timer.setSingleShot(True)
         self._click_timer.setInterval(220)
         self._click_timer.timeout.connect(self.clicked.emit)
+        self._anim = QTimer(self)
+        self._anim.setInterval(50)
+        self._anim.timeout.connect(self._tick)
         self._pixmap: QPixmap | None = None
         lp = _find_logo_path()
         if lp is not None:
@@ -193,6 +207,29 @@ class _OrbModeButton(QPushButton):
     def set_level(self, level: float) -> None:
         self._level = max(0.0, min(1.0, float(level)))
         self.update()
+
+    def _tick(self) -> None:
+        self._phase = (self._phase + 0.12) % (2.0 * math.pi)
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        if not self._anim.isActive():
+            self._anim.start()
+        super().showEvent(event)
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._anim.stop()
+        super().hideEvent(event)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() != Qt.MouseButton.LeftButton:
@@ -236,11 +273,17 @@ class _OrbModeButton(QPushButton):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         box = QRectF(0, 0, 76, 76)
+        breathe = 0.5 + 0.5 * math.sin(self._phase)
+        glow = QColor(self.palette.accent)
+        glow.setAlpha(int(35 + 55 * max(self._level, breathe * 0.25)))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(glow)
+        glow_pad = 1.0 + self._level * 7.0 + breathe * 1.5
+        p.drawEllipse(box.adjusted(glow_pad, glow_pad, -glow_pad, -glow_pad))
         grad = QLinearGradient(0, 0, 76, 76)
         grad.setColorAt(0.0, QColor(self.palette.accent_end))
         grad.setColorAt(1.0, QColor(self.palette.accent))
-        halo = 1.0 + self._level * 5.0
-        p.setPen(Qt.PenStyle.NoPen)
+        halo = 1.0 + self._level * 5.0 + (1.0 if self._hovered else 0.0)
         p.setBrush(grad)
         p.drawEllipse(box.adjusted(halo, halo, -halo, -halo))
         if self._pixmap is not None:
@@ -317,11 +360,15 @@ class _MicToggleButton(QPushButton):
         self.setFlat(True)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
-        self._timer.start(60)
+        self._timer.setInterval(50)
 
     def set_listening(self, on: bool) -> None:
         self._listening = on
-        if not on:
+        if on:
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
             self._level = 0.0
         self.update()
 
@@ -380,15 +427,44 @@ class _GhostHandsSendButton(QPushButton):
         self.palette = palette
         self._busy = False
         self._phase = 0.0
+        self._hovered = False
+        self._pressed = False
         self.setFixedSize(size, size)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFlat(True)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
-        self._timer.start(60)
+        self._timer.setInterval(50)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self._pressed = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._pressed = False
+        self.update()
+        super().mouseReleaseEvent(event)
 
     def set_busy(self, on: bool) -> None:
         self._busy = on
+        if on:
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
         self.update()
 
     def _tick(self) -> None:
@@ -400,12 +476,19 @@ class _GhostHandsSendButton(QPushButton):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = float(self.width()), float(self.height())
+        inset = 3.0 if self._pressed else (1.0 if self._hovered else 2.0)
+        if self._hovered:
+            halo = QColor(self.palette.accent)
+            halo.setAlpha(70)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(halo)
+            p.drawEllipse(QRectF(0, 0, w, h))
         grad = QLinearGradient(0, 0, w, h)
         grad.setColorAt(0.0, QColor(self.palette.accent))
         grad.setColorAt(1.0, QColor(self.palette.accent_end))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(grad)
-        p.drawEllipse(QRectF(2, 2, w - 4, h - 4))
+        p.drawEllipse(QRectF(inset, inset, w - inset * 2, h - inset * 2))
 
         p.setPen(QPen(QColor("#FFFFFF"), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
         cx, cy = w / 2.0, h / 2.0
@@ -426,17 +509,48 @@ class _StopButton(QPushButton):
     def __init__(self, palette: GhostHandsPalette, size: int = 34, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.palette = palette
+        self._hovered = False
+        self._pressed = False
         self.setFixedSize(size, size)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFlat(True)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self._pressed = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._pressed = False
+        self.update()
+        super().mouseReleaseEvent(event)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = float(self.width()), float(self.height())
+        inset = 3.5 if self._pressed else (1.0 if self._hovered else 2.0)
+        if self._hovered:
+            halo = QColor(self.palette.stop_bg)
+            halo.setAlpha(75)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(halo)
+            p.drawEllipse(QRectF(0, 0, w, h))
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor(self.palette.stop_bg))
-        p.drawEllipse(QRectF(2, 2, w - 4, h - 4))
+        p.drawEllipse(QRectF(inset, inset, w - inset * 2, h - inset * 2))
         p.setBrush(QColor(self.palette.stop_fg))
         sq = w * 0.28
         p.drawRoundedRect(QRectF((w - sq) / 2, (h - sq) / 2, sq, sq), 2.5, 2.5)
@@ -478,6 +592,10 @@ class GhostHandsSettingsWindow(QWidget):
         self.resize(580, 560)
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
         self.perm_checked.connect(self._apply_perm_result)
+        self._activity_refresh_timer = QTimer(self)
+        self._activity_refresh_timer.setSingleShot(True)
+        self._activity_refresh_timer.setInterval(180)
+        self._activity_refresh_timer.timeout.connect(self._refresh_activity_now)
         self._apply_qss()
         self._build()
 
@@ -552,11 +670,19 @@ class GhostHandsSettingsWindow(QWidget):
             }}
             QScrollArea {{ border: none; background: transparent; }}
             QWidget#scrollBody {{ background: transparent; }}
+            QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px; }}
+            QScrollBar::handle:vertical {{ background: {pal.border}; border-radius: 4px; min-height: 24px; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+            QPushButton#tabBtn:hover {{ color: {pal.text}; }}
+            QPushButton#ghostBtn:hover {{ border: 1px solid {pal.accent}; }}
+            QPushButton#primaryBtn:hover {{ border: 1px solid {pal.accent_end}; }}
         """)
 
     def _wrap_scroll(self, inner: QWidget) -> QScrollArea:
         inner.setObjectName("scrollBody")
         sa = QScrollArea()
+        sa.setFrameShape(QFrame.Shape.NoFrame)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         sa.setWidgetResizable(True)
         sa.setWidget(inner)
         return sa
@@ -628,7 +754,8 @@ class GhostHandsSettingsWindow(QWidget):
         for i, b in enumerate(self._tab_btns):
             b.setChecked(i == idx)
         if idx == 2:
-            self._refresh_activity_ui()
+            self._activity_refresh_timer.stop()
+            self._refresh_activity_now()
 
     def _build_connection_tab(self) -> QWidget:
         w = QWidget()
@@ -915,6 +1042,11 @@ class GhostHandsSettingsWindow(QWidget):
         return w
 
     def _refresh_activity_ui(self) -> None:
+        """Coalesce bursts of activity updates into one smooth UI refresh."""
+        if not self._activity_refresh_timer.isActive():
+            self._activity_refresh_timer.start()
+
+    def _refresh_activity_now(self) -> None:
         entries = self.activity.entries()
         self.act_header.setText(f"Session activity · {len(entries)}")
         while self.act_body_lay.count():
@@ -926,7 +1058,7 @@ class GhostHandsSettingsWindow(QWidget):
             empty.setProperty("muted", True)
             self.act_body_lay.addWidget(empty)
             return
-        for e in entries[:50]:
+        for e in entries[:30]:
             lbl = QLabel(f"{e.status} · {len(e.steps)} steps — {e.format_summary()}")
             lbl.setWordWrap(True)
             lbl.setStyleSheet(f"color: {self.palette.text_muted}; font-size: 11px;")
@@ -977,11 +1109,27 @@ class GhostHandsBarWindow(QWidget):
         self._mic_retries = 0
         self._user_muted = False
         self._elapsed_started = 0.0
+        self._last_submit_at = 0.0
+        self._last_status_text = ""
+        self._pending_status: tuple[str, bool] | None = None
+        self._level_target = 0.0
+        self._level_display = 0.0
+        self._live_dots = 0
         self._elapsed_timer = QTimer(self)
         self._elapsed_timer.timeout.connect(self._tick_busy_elapsed)
+        self._status_timer = QTimer(self)
+        self._status_timer.setSingleShot(True)
+        self._status_timer.setInterval(25)
+        self._status_timer.timeout.connect(self._flush_status)
+        self._level_timer = QTimer(self)
+        self._level_timer.setInterval(50)
+        self._level_timer.timeout.connect(self._tick_level)
+        self._live_pulse_timer = QTimer(self)
+        self._live_pulse_timer.setInterval(550)
+        self._live_pulse_timer.timeout.connect(self._tick_live_pulse)
         self._reply_timer = QTimer(self)
         self._reply_timer.setSingleShot(True)
-        self._reply_timer.timeout.connect(lambda: self.reply_row.setVisible(False) if hasattr(self, "reply_row") else None)
+        self._reply_timer.timeout.connect(self._clear_transient_reply)
 
         self.listener = ContinuousVoiceListener()
         self._live_session: GeminiLiveSession | None = None
@@ -1023,6 +1171,7 @@ class GhostHandsBarWindow(QWidget):
 
         self.card = QFrame()
         self.card.setObjectName("ghosthandsCard")
+        self.card.setCursor(Qt.CursorShape.OpenHandCursor)
         # No QGraphicsDropShadowEffect on interactive parent — keeps all buttons crisp & clickable on Windows Qt6
 
         c_lay = QVBoxLayout(self.card)
@@ -1100,6 +1249,11 @@ class GhostHandsBarWindow(QWidget):
         r_lay.setContentsMargins(6, 7, 4, 2)
         self.reply_lbl = QLabel("")
         self.reply_lbl.setWordWrap(True)
+        self._reply_opacity = QGraphicsOpacityEffect(self.reply_lbl)
+        self._reply_opacity.setOpacity(1.0)
+        self.reply_lbl.setGraphicsEffect(self._reply_opacity)
+        self._reply_anim = QPropertyAnimation(self._reply_opacity, b"opacity", self)
+        self._reply_anim.setDuration(160)
         close_r = _VectorIconButton("close", self.palette, 22)
         close_r.clicked.connect(lambda: (self.reply_row.setVisible(False), self.adjustSize()))
         r_lay.addWidget(self.reply_lbl, 1)
@@ -1146,11 +1300,16 @@ class GhostHandsBarWindow(QWidget):
                 padding: 5px 13px;
                 font-size: 13px;
             }}
+            QLineEdit:hover {{ border: 1px solid {pal.accent_soft}; }}
             QLineEdit:focus {{ border: 1px solid {pal.accent}; }}
             QLabel {{ color: {pal.text}; font-size: 12.5px; background: transparent; }}
         """)
         self.logo.set_cut_color(pal.bg)
-        self.subtitle_lbl.setStyleSheet(f"color: {pal.text_muted}; font-size: 11px; padding-left: 4px;")
+        active = self._busy or self._live_state in {"connecting", "live", "reconnecting"}
+        self.subtitle_lbl.setStyleSheet(
+            f"color: {pal.accent_text if active else pal.text_muted}; font-size: 11px; padding-left: 4px;"
+        )
+        self._last_status_text = ""
         self.reply_row.setStyleSheet(f"border-top: 1px solid {pal.border};")
         self.task_strip.setStyleSheet(f"color: {pal.accent_text}; font-size: 11px; font-weight: 600; padding-left: 4px;")
         for w in (self.settings_btn, self.send_btn, self.stop_btn, self.chevron_btn, self.orb_btn):
@@ -1272,35 +1431,64 @@ class GhostHandsBarWindow(QWidget):
     def _tick_busy_elapsed(self) -> None:
         if self._busy and self._elapsed_started:
             secs = int(time.monotonic() - self._elapsed_started)
-            self.subtitle_lbl.setText(f"● Working… {secs}s")
+            self._last_status_text = f"● Working… {secs}s"
+            self.subtitle_lbl.setText(self._last_status_text)
             self.subtitle_lbl.setStyleSheet(
                 f"color: {self.palette.accent_text}; font-size: 11px; padding-left: 4px;"
             )
 
     def _set_status(self, text: str, active: bool) -> None:
-        self.subtitle_lbl.setText(text)
-        self.subtitle_lbl.setStyleSheet(
-            f"color: {self.palette.accent_text if active else self.palette.text_muted}; font-size: 11px; padding-left: 4px;"
-        )
+        """Coalesce rapid status messages to avoid Qt layout/paint thrash."""
+        self._pending_status = (text, active)
+        if not self._status_timer.isActive():
+            self._status_timer.start()
+
+    def _flush_status(self) -> None:
+        pending = self._pending_status
+        self._pending_status = None
+        if pending is None:
+            return
+        text, active = pending
         self.send_btn.set_busy(active)
-        self.stop_btn.setVisible(active or self._live_state in {"connecting", "live", "reconnecting"})
+        want_stop = active or self._live_state in {"connecting", "live", "reconnecting"}
+        if self.stop_btn.isVisible() != want_stop:
+            self.stop_btn.setVisible(want_stop)
+            self.adjustSize()
+        if text != self._last_status_text:
+            self._last_status_text = text
+            self.subtitle_lbl.setText(text)
+            self.subtitle_lbl.setStyleSheet(
+                f"color: {self.palette.accent_text if active else self.palette.text_muted}; font-size: 11px; padding-left: 4px;"
+            )
+            if self._tray is not None:
+                self._tray.setToolTip(f"GhostHands · {text[:80]}")
         if active and self._busy and text.startswith("● Working"):
-            self._elapsed_started = time.monotonic()
-            self._elapsed_timer.start(1000)
+            if not self._elapsed_timer.isActive():
+                self._elapsed_started = time.monotonic()
+                self._elapsed_timer.start(1000)
         else:
             self._elapsed_timer.stop()
             self._elapsed_started = 0.0
-        if self._tray is not None:
-            self._tray.setToolTip(f"GhostHands · {text[:80]}")
-        self.adjustSize()
 
     def _on_audio_level(self, lv: float) -> None:
-        self.orb_btn.set_level(lv)
+        self._level_target = max(0.0, min(1.0, float(lv)))
+        if not self._level_timer.isActive():
+            self._level_timer.start()
+
+    def _tick_level(self) -> None:
+        self._level_display += (self._level_target - self._level_display) * 0.32
+        if abs(self._level_target - self._level_display) < 0.005:
+            self._level_display = self._level_target
+            self._level_timer.stop()
+        self.orb_btn.set_level(self._level_display)
         if self._live_state in {"connecting", "live", "reconnecting"} or not self.listener.is_running or self._busy:
             return
-        want = "◉ Hearing" if lv > 0.14 else "● Listening"
-        if self.mic_btn.text() != want:
-            self.mic_btn.setText(want)
+        # Hysteresis prevents rapid "Listening"/"Hearing" flicker near the threshold.
+        current = self.mic_btn.text()
+        if current != "◉ Hearing" and self._level_display > 0.16:
+            self.mic_btn.setText("◉ Hearing")
+        elif current != "● Listening" and self._level_display < 0.11:
+            self.mic_btn.setText("● Listening")
 
     def _style_talk_btn(self, listening: bool, label: str | None = None) -> None:
         pal = self.palette
@@ -1308,14 +1496,17 @@ class GhostHandsBarWindow(QWidget):
             self.mic_btn.setText(label or "● Listening")
             self.mic_btn.setStyleSheet(
                 f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {pal.accent}, stop:1 {pal.accent_end});"
-                " color: #0B0F19; border: none; border-radius: 17px; padding: 0 14px; font-weight: 800; font-size: 12px; }}"
+                " color: #0B0F19; border: none; border-radius: 17px; padding: 0 14px; font-weight: 800; font-size: 12px; }"
+                " QPushButton:hover { border: 1px solid rgba(255,255,255,140); }"
+                " QPushButton:pressed { border: 2px solid rgba(255,255,255,190); }"
             )
         else:
             self.mic_btn.setText(label or "○ Talk")
             self.mic_btn.setStyleSheet(
                 f"QPushButton {{ background: {pal.surface}; color: {pal.text};"
                 f" border: 1px solid {pal.border}; border-radius: 17px; padding: 0 14px; font-weight: 700; font-size: 12px; }}"
-                f" QPushButton:hover {{ border: 1px solid {pal.accent}; }}"
+                f" QPushButton:hover {{ border: 1px solid {pal.accent}; background: {pal.surface_alt}; }}"
+                f" QPushButton:pressed {{ border: 2px solid {pal.accent}; }}"
             )
 
     def _style_live_btn(self, state: str) -> None:
@@ -1357,9 +1548,24 @@ class GhostHandsBarWindow(QWidget):
             ),
         )
         self.live_btn.setText(label)
-        self.live_btn.setStyleSheet(qss)
+        self.live_btn.setStyleSheet(qss + " QPushButton:pressed { border: 2px solid rgba(255,255,255,170); }")
         self.live_btn.setToolTip(tip)
         self.orb_btn.setToolTip(f"GhostHands · {label}")
+        if state in {"connecting", "reconnecting"}:
+            self._live_dots = 0
+            if not self._live_pulse_timer.isActive():
+                self._live_pulse_timer.start()
+        else:
+            self._live_pulse_timer.stop()
+
+    def _tick_live_pulse(self) -> None:
+        if self._live_state not in {"connecting", "reconnecting"}:
+            self._live_pulse_timer.stop()
+            return
+        self._live_dots = (self._live_dots + 1) % 4
+        dots = "." * self._live_dots
+        base = "◌ Connecting" if self._live_state == "connecting" else "↻ Reconnecting"
+        self.live_btn.setText(base + dots)
 
     def _on_live_state(self, state: str, message: str = "") -> None:
         """React to GeminiLiveSession state changes so the UI never shows a dead 'Live On'."""
@@ -1421,11 +1627,21 @@ class GhostHandsBarWindow(QWidget):
         self.reply_lbl.setStyleSheet(
             f"color: {self.palette.warn if is_error else self.palette.text}; font-size: 12px; background: transparent;"
         )
+        was_visible = self.reply_row.isVisible()
         self.reply_row.setVisible(bool(text.strip()))
+        if text.strip():
+            self._reply_anim.stop()
+            self._reply_anim.setStartValue(0.35 if was_visible else 0.0)
+            self._reply_anim.setEndValue(1.0)
+            self._reply_anim.start()
         if text.startswith("Sent to Live:") or text.startswith("Live settings applied"):
             self._reply_timer.start(4000)
         else:
             self._reply_timer.stop()
+        self.adjustSize()
+
+    def _clear_transient_reply(self) -> None:
+        self.reply_row.setVisible(False)
         self.adjustSize()
 
     def _is_live_active(self) -> bool:
@@ -1492,8 +1708,10 @@ class GhostHandsBarWindow(QWidget):
 
     def _submit_text(self) -> None:
         prompt = self.input_ed.text().strip()
-        if not prompt or self._busy:
+        now = time.monotonic()
+        if not prompt or self._busy or now - self._last_submit_at < 0.18:
             return
+        self._last_submit_at = now
         self.input_ed.clear()
         self.input_ed.remember(prompt)
         if self._is_live_active() and self._live_session is not None:
@@ -1696,6 +1914,7 @@ class GhostHandsBarWindow(QWidget):
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             self._drag_pos = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
@@ -1705,6 +1924,7 @@ class GhostHandsBarWindow(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         self._drag_pos = None
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
 
 
 def launch_ghosthands_bar_ui(theme_mode: str = "dark", orb_mode: bool = False) -> None:
