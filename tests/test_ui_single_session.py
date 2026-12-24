@@ -72,6 +72,7 @@ class TestGhostHandsLiveUI(unittest.TestCase):
 
         win = MagicMock()
         win._busy = False
+        win._last_submit_at = 0.0
         win._is_live_active.return_value = True
         win.input_ed.text.return_value = "  open notepad  "
         GhostHandsBarWindow._submit_text(win)
@@ -112,6 +113,58 @@ class TestGhostHandsLiveUI(unittest.TestCase):
         ed.remember("first command")
         ed.remember("second command")
         self.assertEqual(ed.history, ["second command", "first command"])
+
+
+    def test_submit_debounce_prevents_duplicate_commands(self) -> None:
+        import time
+
+        from ui.ghosthands_bar_ui import GhostHandsBarWindow
+
+        win = MagicMock()
+        win._busy = False
+        win._last_submit_at = time.monotonic()
+        win.input_ed.text.return_value = "open notepad"
+        GhostHandsBarWindow._submit_text(win)
+        win._live_session.send_text.assert_not_called()
+        win._run_prompt_async.assert_not_called()
+
+    def test_status_updates_are_coalesced(self) -> None:
+        from ui.ghosthands_bar_ui import GhostHandsBarWindow
+
+        win = MagicMock()
+        win._status_timer.isActive.return_value = False
+        win._live_state = "off"
+        win._busy = False
+        win.subtitle_lbl.text.return_value = ""
+        GhostHandsBarWindow._set_status(win, "● Working…", True)
+        self.assertEqual(win._pending_status, ("● Working…", True))
+        win._status_timer.start.assert_called_once()
+        GhostHandsBarWindow._flush_status(win)
+        win.subtitle_lbl.setText.assert_called_once_with("● Working…")
+
+    def test_audio_level_hysteresis_prevents_flicker(self) -> None:
+        from ui.ghosthands_bar_ui import GhostHandsBarWindow
+
+        win = MagicMock()
+        win._live_state = "off"
+        win._busy = False
+        win.listener.is_running = True
+        win._level_display = 0.18
+        win._level_target = 0.18
+        win.mic_btn.text.return_value = "● Listening"
+        GhostHandsBarWindow._tick_level(win)
+        win.mic_btn.setText.assert_called_with("◉ Hearing")
+
+        win.mic_btn.text.return_value = "◉ Hearing"
+        win._level_display = 0.12
+        win._level_target = 0.12
+        GhostHandsBarWindow._tick_level(win)
+        self.assertEqual(win.mic_btn.setText.call_count, 1)
+
+        win._level_display = 0.05
+        win._level_target = 0.05
+        GhostHandsBarWindow._tick_level(win)
+        win.mic_btn.setText.assert_called_with("● Listening")
 
 
 if __name__ == "__main__":
