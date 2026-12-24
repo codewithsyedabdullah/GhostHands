@@ -222,6 +222,52 @@ def transcribe_wav(
     raise RuntimeError(f"Voice transcription failed ({detail})")
 
 
+_HALLUCINATION_PHRASES = frozenset({
+    "thanks for watching", "thank you for watching",
+    "bye bye", "bye-bye", "goodbye", "subscribe", "like and subscribe",
+    "no", "no no no", "uh", "um", "hmm", "you", "thank you",
+})
+
+
+def clean_transcript(text: str) -> str:
+    """Reject common Whisper/STT noise hallucinations before executing commands."""
+    import re
+    from collections import Counter
+
+    clean = " ".join((text or "").split()).strip()
+    if not clean:
+        return ""
+    words = re.findall(r"[a-z0-9']+", clean.lower())
+    if not words:
+        return ""
+    flat = " ".join(words)
+    if flat in _HALLUCINATION_PHRASES:
+        return ""
+    if len(words) >= 5:
+        top_word, top_count = Counter(words).most_common(1)[0]
+        if top_count >= 4 and top_count / len(words) > 0.32:
+            return ""
+    return clean
+
+
+def strip_wake_word(text: str, wake_word: str = "hey ghosthands") -> str | None:
+    """Return the command after a wake word, or None if the wake word is absent."""
+    import re
+
+    phrase = " ".join((wake_word or "hey ghosthands").lower().split())
+    variants = {phrase, phrase.replace("hey ", ""), "ghost hands", "hey ghost hands"}
+    clean = " ".join((text or "").split()).strip()
+    low = clean.lower()
+    for variant in sorted(variants, key=len, reverse=True):
+        if not variant:
+            continue
+        match = re.search(r"\b" + re.escape(variant) + r"\b", low)
+        if match:
+            rest = clean[match.end():].strip(" ,.:;!?-")
+            return rest or ""
+    return None
+
+
 def compute_rms(pcm_bytes: bytes) -> float:
     """Compute RMS energy of int16 mono PCM bytes (pure Python/numpy)."""
     if not pcm_bytes:
@@ -249,14 +295,15 @@ class ContinuousVoiceListener:
     def __init__(
         self,
         sample_rate: int = 16000,
-        speech_threshold: float = 240.0,
-        silence_duration_s: float = 1.15,
-        min_speech_s: float = 0.35,
+        speech_threshold: float = 420.0,
+        silence_duration_s: float = 1.1,
+        min_speech_s: float = 0.45,
     ) -> None:
         self.sample_rate = sample_rate
         self.speech_threshold = speech_threshold
         self.silence_duration_s = silence_duration_s
         self.min_speech_s = min_speech_s
+        self.noise_floor = 45.0
         self._running = False
         self._thread: threading.Thread | None = None
 
@@ -285,7 +332,10 @@ class ContinuousVoiceListener:
 
                 speaking = False
                 silent_chunks = 0
+                speech_chunks = 0
+                cooldown_until = 0.0
                 frames: list[bytes] = []
+                rms_values: list[float] = []
                 preroll: deque[bytes] = deque(maxlen=3)  # 300ms pre-roll prevents clipping first syllable
 
                 with sd.InputStream(
@@ -300,8 +350,10 @@ class ContinuousVoiceListener:
                         # Ignore mic input while GhostHands TTS is speaking (+ cooldown tail)
                         if is_speaking():
                             speaking = False
+                            speech_chunks = 0
                             silent_chunks = 0
                             frames = []
+                            rms_values = []
                             preroll.clear()
                             if on_level:
                                 try:
@@ -316,29 +368,48 @@ class ContinuousVoiceListener:
                             except Exception:
                                 pass
 
-                        if rms >= self.speech_threshold:
-                            if not speaking:
+                        # Adapt to the room's ambient noise so a TV/fan doesn't trigger commands.
+                        if not speaking and rms < self.speech_threshold * 0.8:
+                            self.noise_floor = min(400.0, self.noise_floor * 0.98 + rms * 0.02)
+                        threshold = max(self.speech_threshold, self.noise_floor * 3.2)
+                        now = time.monotonic()
+
+                        if rms >= threshold and now >= cooldown_until:
+                            speech_chunks += 1
+                            if not speaking and speech_chunks >= 2:
                                 speaking = True
                                 frames = list(preroll)
+                                rms_values = []
                                 if on_speech_start:
                                     on_speech_start()
-                            silent_chunks = 0
-                            frames.append(pcm)
+                            if speaking:
+                                silent_chunks = 0
+                                frames.append(pcm)
+                                rms_values.append(rms)
                         elif speaking:
+                            speech_chunks = 0
                             frames.append(pcm)
                             silent_chunks += 1
                             if silent_chunks >= silence_chunks_needed:
                                 speaking = False
-                                if len(frames) >= min_speech_chunks:
+                                avg_rms = sum(rms_values) / max(1, len(rms_values))
+                                # Drop quiet room noise / distant TV before spending STT calls.
+                                if (
+                                    len(frames) >= min_speech_chunks + 1
+                                    and avg_rms >= max(140.0, self.noise_floor * 1.8)
+                                ):
                                     raw_pcm = b"".join(frames)
                                     wav_bytes = _pcm_to_wav_bytes(raw_pcm, self.sample_rate)
-                                    print(f"[Voice] Heard speech ({len(frames)*100}ms, RMS={compute_rms(raw_pcm):.0f}) — decoding...")
+                                    print(f"[Voice] Heard speech ({len(frames)*100}ms, RMS={avg_rms:.0f}) — decoding...")
+                                    cooldown_until = now + 0.35
                                     threading.Thread(
                                         target=on_utterance, args=(wav_bytes,), daemon=True
                                     ).start()
                                 frames = []
+                                rms_values = []
                                 silent_chunks = 0
                         else:
+                            speech_chunks = 0
                             preroll.append(pcm)
             except Exception as exc:
                 self._running = False

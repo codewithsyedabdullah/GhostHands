@@ -167,5 +167,33 @@ class TestGhostHandsLiveUI(unittest.TestCase):
         win.mic_btn.setText.assert_called_with("● Listening")
 
 
+    def test_voice_commands_require_wake_word_when_enabled(self) -> None:
+        from ui.ghosthands_bar_ui import GhostHandsBarWindow
+
+        win = MagicMock()
+        win._busy = False
+        win._is_live_active.return_value = False
+        win.settings = MagicMock(
+            base_url="",
+            api_key="",
+            voice_language="en",
+            whisper_model="base",
+            require_wake_word=True,
+            wake_word="hey ghosthands",
+        )
+        with patch("ui.ghosthands_bar_ui.transcribe_wav", return_value="open notepad"):
+            GhostHandsBarWindow._on_voice_wav(win, b"fake-wav")
+        win._run_prompt_async.assert_not_called()
+
+        with patch("ui.ghosthands_bar_ui.transcribe_wav", return_value="Hey GhostHands, open notepad"):
+            GhostHandsBarWindow._on_voice_wav(win, b"fake-wav")
+        win._run_prompt_async.assert_called_once_with("open notepad")
+
+        win._run_prompt_async.reset_mock()
+        with patch("ui.ghosthands_bar_ui.transcribe_wav", return_value="No, no, no, no, no, no"):
+            GhostHandsBarWindow._on_voice_wav(win, b"fake-wav")
+        win._run_prompt_async.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

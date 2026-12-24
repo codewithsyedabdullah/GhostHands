@@ -52,7 +52,13 @@ from PySide6.QtWidgets import (
 
 from ai.gemini_live import GeminiLiveSession, resolve_api_key
 from ai.orchestrator import AgentOrchestrator
-from ai.voice import ContinuousVoiceListener, check_microphone, transcribe_wav
+from ai.voice import (
+    ContinuousVoiceListener,
+    check_microphone,
+    clean_transcript,
+    strip_wake_word,
+    transcribe_wav,
+)
 from base.activity import ActivityEntry, ActivityLog, StepRecord
 from base.providers_catalog import (
     DEFAULT_MODELS,
@@ -116,6 +122,9 @@ class _CommandLineEdit(QLineEdit):
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+_VOICE_THRESHOLDS = {"low": 800.0, "balanced": 420.0, "high": 220.0}
 
 
 def _find_logo_path() -> Path | None:
@@ -847,6 +856,37 @@ class GhostHandsSettingsWindow(QWidget):
         w_row.addWidget(self.whisper_cb, 1)
         lay.addLayout(w_row)
 
+        sens_row = QHBoxLayout()
+        sens_row.addWidget(QLabel("Mic sensitivity"))
+        self.sensitivity_cb = QComboBox()
+        for label, key in (
+            ("Low · noisy room", "low"),
+            ("Balanced · recommended", "balanced"),
+            ("High · quiet room", "high"),
+        ):
+            self.sensitivity_cb.addItem(label, key)
+        si = self.sensitivity_cb.findData(getattr(self.settings, "voice_sensitivity", "balanced") or "balanced")
+        if si >= 0:
+            self.sensitivity_cb.setCurrentIndex(si)
+        sens_row.addWidget(self.sensitivity_cb, 1)
+        lay.addLayout(sens_row)
+
+        wake_card = QFrame()
+        wake_card.setObjectName("card")
+        wc_lay = QVBoxLayout(wake_card)
+        wc_lay.setContentsMargins(14, 10, 14, 10)
+        wc_lay.setSpacing(6)
+        self.wake_chk = QCheckBox('Require wake word (ignore TV / background speech)')
+        self.wake_chk.setChecked(bool(getattr(self.settings, "require_wake_word", False)))
+        wc_lay.addWidget(self.wake_chk)
+        wake_row = QHBoxLayout()
+        wake_row.addWidget(QLabel("Wake phrase"))
+        self.wake_ed = QLineEdit(getattr(self.settings, "wake_word", "hey ghosthands") or "hey ghosthands")
+        self.wake_ed.setPlaceholderText("hey ghosthands")
+        wake_row.addWidget(self.wake_ed, 1)
+        wc_lay.addLayout(wake_row)
+        lay.addWidget(wake_card)
+
         test_btn = QPushButton("Check configuration")
         test_btn.setObjectName("ghostBtn")
         test_btn.clicked.connect(self._check_connection_config)
@@ -1074,6 +1114,9 @@ class GhostHandsSettingsWindow(QWidget):
         self.settings.continuous_listening = self.always_listen_chk.isChecked()
         self.settings.speak_replies = self.speak_chk.isChecked()
         self.settings.whisper_model = str(self.whisper_cb.currentData() or "base")
+        self.settings.voice_sensitivity = str(self.sensitivity_cb.currentData() or "balanced")
+        self.settings.require_wake_word = self.wake_chk.isChecked()
+        self.settings.wake_word = self.wake_ed.text().strip().lower() or "hey ghosthands"
         self.settings.reply_voice = str(self.voice_cb.currentData() or "Puck")
         self.settings.live_vision = self.live_vision_chk.isChecked()
         chosen_mode = str(self.review_cb.currentData() or "drive").lower()
@@ -1647,11 +1690,16 @@ class GhostHandsBarWindow(QWidget):
     def _is_live_active(self) -> bool:
         return self._live_state in {"connecting", "live", "reconnecting"} and self._live_session is not None
 
+    def _apply_voice_sensitivity(self) -> None:
+        key = str(getattr(self.settings, "voice_sensitivity", "balanced") or "balanced").lower()
+        self.listener.speech_threshold = _VOICE_THRESHOLDS.get(key, 420.0)
+
     def _start_voice(self) -> None:
         if self.listener.is_running:
             return
         if self._is_live_active():
             return
+        self._apply_voice_sensitivity()
         try:
             self.listener.start(
                 on_utterance=self._on_voice_wav,
@@ -1699,10 +1747,19 @@ class GhostHandsBarWindow(QWidget):
             self.signals.reply.emit(f"Voice error: {_short_err(exc)}")
             self.signals.status.emit(self._default_subtitle(), False)
             return
-        clean = (text or "").strip()
+        clean = clean_transcript(text or "")
         if not clean:
             self.signals.status.emit(self._default_subtitle(), False)
             return
+        if bool(getattr(self.settings, "require_wake_word", False)):
+            command = strip_wake_word(clean, getattr(self.settings, "wake_word", "hey ghosthands"))
+            if command is None:
+                self.signals.status.emit(self._default_subtitle(), False)
+                return
+            clean = command.strip()
+            if not clean:
+                self.signals.status.emit("● Waiting for a command…", False)
+                return
         self.signals.reply.emit(f"Heard: {clean}")
         self._run_prompt_async(clean)
 
@@ -1848,9 +1905,15 @@ class GhostHandsBarWindow(QWidget):
     def _on_settings_saved(self, theme_name: str) -> None:
         was_live = self._live_state in {"connecting", "live", "reconnecting"}
         self.settings = load_settings()
+        if self._settings_win is not None:
+            self._settings_win.settings = self.settings
         self.orchestrator.update_settings(self.settings)
+        self._apply_voice_sensitivity()
         self.palette = get_ghosthands_palette(theme_name)
         self._apply_theme()
+        if self._settings_win is not None:
+            self._settings_win.palette = self.palette
+            self._settings_win._apply_qss()
         from base.providers_catalog import is_live_only_model
 
         if was_live:
