@@ -6,10 +6,11 @@ import asyncio
 import base64
 import json
 import unittest
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from ai.gemini_live import (
     DESKTOP_TOOL_DECLARATIONS,
+    GeminiLiveError,
     GeminiLiveSession,
     build_audio_chunk_message,
     build_setup_message,
@@ -179,6 +180,116 @@ class TestGeminiLiveExecution(unittest.TestCase):
         self.assertEqual(fr["response"], {"ok": True, "result": "Displayed text overlay"})
         self.assertIn(("You", "put my name on my head"), transcripts)
         self.assertIn(("Gemini", "Done."), transcripts)
+
+
+class TestGeminiLiveResilience(unittest.TestCase):
+    def test_classify_error_distinguishes_fatal_and_recoverable(self) -> None:
+        code, msg, recoverable, is_1011 = GeminiLiveSession._classify_error(
+            GeminiLiveError("server returned 1011", code=1011)
+        )
+        self.assertEqual(code, 1011)
+        self.assertTrue(recoverable)
+        self.assertTrue(is_1011)
+        self.assertIn("1011", msg)
+
+        _, _, recoverable, _ = GeminiLiveSession._classify_error(
+            GeminiLiveError("API_KEY_INVALID", code=400)
+        )
+        self.assertFalse(recoverable)
+
+    def test_send_text_queues_commands_and_emits_state(self) -> None:
+        states: list[tuple[str, str]] = []
+        s = GeminiLiveSession(
+            settings=UserSettings(api_key="test-key"),
+            api_key="test-key",
+            enable_audio_io=False,
+            on_state=lambda state, msg: states.append((state, msg)),
+        )
+        self.assertTrue(s.send_text("open notepad"))
+        self.assertEqual(s._pending_texts, ["open notepad"])
+        s._emit_state("live", "Connected")
+        self.assertEqual(states[-1][0], "live")
+        s._emit_state("error", "1011")
+        self.assertEqual(states[-1][0], "error")
+        s._emit_state("off", "Stopped")
+        self.assertEqual(states[-1][0], "off")
+
+    def test_handle_server_message_error_and_setup_complete(self) -> None:
+        states: list[str] = []
+        statuses: list[str] = []
+        s = GeminiLiveSession(
+            settings=UserSettings(api_key="test-key"),
+            api_key="test-key",
+            enable_audio_io=False,
+            on_status=statuses.append,
+            on_state=lambda state, _msg: states.append(state),
+        )
+        ws = _FakeWS()
+        with self.assertRaises(GeminiLiveError):
+            asyncio.run(s.handle_server_message(json.dumps({"error": {"code": 1011, "message": "internal"}}), ws))
+        asyncio.run(s.handle_server_message("{not json", ws))
+        asyncio.run(s.handle_server_message(json.dumps({"setupComplete": {}}), ws))
+        self.assertTrue(s.connected)
+        self.assertIn("live", states)
+
+    def test_blocking_loop_retries_transient_failures_without_giving_up(self) -> None:
+        states: list[str] = []
+        s = GeminiLiveSession(
+            settings=UserSettings(api_key="test-key"),
+            api_key="test-key",
+            enable_audio_io=False,
+            on_state=lambda state, _msg: states.append(state),
+        )
+        s.resumption_handle = "stale-handle"
+        calls = {"n": 0}
+
+        def _fake_run(coro) -> None:
+            coro.close()
+            calls["n"] += 1
+            if calls["n"] >= 4:
+                s.stop_event.set()
+                return
+            raise GeminiLiveError("server 1011", code=1011)
+
+        with (
+            patch("ai.gemini_live.asyncio.run", side_effect=_fake_run),
+            patch("ai.voice.set_live_audio_active"),
+            patch.object(s.stop_event, "wait", return_value=False),
+        ):
+            s.run_blocking()
+
+        self.assertGreaterEqual(calls["n"], 4)
+        self.assertGreaterEqual(s.reconnect_count, 4)
+        self.assertIsNone(s.resumption_handle)
+        self.assertIn("gemini-4-live", s.model)
+        self.assertIn("reconnecting", states)
+        self.assertEqual(states[-1], "off")
+
+    def test_blocking_loop_falls_back_to_minimal_setup_on_400(self) -> None:
+        s = GeminiLiveSession(
+            settings=UserSettings(api_key="test-key"),
+            api_key="test-key",
+            enable_audio_io=False,
+        )
+        calls = {"n": 0}
+
+        def _fake_run(coro) -> None:
+            coro.close()
+            calls["n"] += 1
+            if calls["n"] >= 2:
+                s.stop_event.set()
+                return
+            raise GeminiLiveError("Invalid argument: contextWindowCompression", code=400)
+
+        with (
+            patch("ai.gemini_live.asyncio.run", side_effect=_fake_run),
+            patch("ai.voice.set_live_audio_active"),
+            patch.object(s.stop_event, "wait", return_value=False),
+        ):
+            s.run_blocking()
+
+        self.assertTrue(s._minimal_setup)
+        self.assertGreaterEqual(calls["n"], 2)
 
 
 if __name__ == "__main__":

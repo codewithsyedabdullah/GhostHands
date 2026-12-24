@@ -17,6 +17,7 @@ class UserSettings:
     model: str = "gpt-4o-mini"
     whisper_model: str = "whisper-large-v3-turbo"
     reply_voice: str = "Puck"
+    live_vision: bool = True
     voice_language: str = "en"
     always_listen: bool = True
     continuous_listening: bool = True

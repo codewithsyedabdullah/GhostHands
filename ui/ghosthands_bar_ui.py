@@ -24,11 +24,13 @@ from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QIcon,
+    QKeySequence,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -66,7 +68,53 @@ from ui.ghosthands_palette import GhostHandsPalette, get_ghosthands_palette
 
 def _short_err(exc: Exception | str) -> str:
     msg = str(exc).strip() or "Error"
-    return msg if len(msg) <= 92 else msg[:89] + "…"
+    low = msg.lower()
+    if any(tok in low for tok in ("api_key_invalid", "api key not valid", "invalid api key")):
+        return "Invalid API key — open Settings and paste a valid key."
+    if any(tok in low for tok in ("1011", "internal error")):
+        return "Gemini Live server error 1011 — reconnecting automatically."
+    if "429" in low or "rate limit" in low or "quota" in low:
+        return "Rate limit reached — backing off and retrying automatically."
+    if "1006" in low or "connectionreset" in low or "timed out" in low:
+        return "Connection interrupted — reconnecting automatically."
+    if any(tok in low for tok in ("permission denied", "device unavailable", "invalid device")):
+        return "Microphone unavailable — check Windows mic permissions."
+    return msg if len(msg) <= 110 else msg[:107] + "…"
+
+
+class _CommandLineEdit(QLineEdit):
+    """Command input with Up/Down recall of previously submitted prompts."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.history: list[str] = []
+        self._cursor = -1
+        self._draft = ""
+
+    def remember(self, text: str) -> None:
+        clean = (text or "").strip()
+        if not clean:
+            return
+        if not self.history or self.history[0] != clean:
+            self.history.insert(0, clean)
+            del self.history[50:]
+        self._cursor = -1
+        self._draft = ""
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        key = event.key()
+        if key in (Qt.Key.Key_Up, Qt.Key.Key_Down) and self.history:
+            if self._cursor < 0:
+                self._draft = self.text()
+            if key == Qt.Key.Key_Up:
+                self._cursor = min(len(self.history) - 1, self._cursor + 1)
+            else:
+                self._cursor -= 1
+            self.setText(self.history[self._cursor] if self._cursor >= 0 else self._draft)
+            self.setCursorPosition(len(self.text()))
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 def _find_logo_path() -> Path | None:
@@ -401,6 +449,7 @@ class _UISignals(QObject):
     mic_state = Signal(bool)
     activity_updated = Signal()
     overlay_visible = Signal(bool, object)
+    live_state = Signal(str, str)
 
 
 class GhostHandsSettingsWindow(QWidget):
@@ -408,6 +457,8 @@ class GhostHandsSettingsWindow(QWidget):
 
     saved = Signal(str)  # emits chosen theme name ("dark" | "light")
     quit_requested = Signal()
+    activity_updated = Signal()
+    perm_checked = Signal(object, bool, str)
 
     def __init__(
         self,
@@ -426,6 +477,7 @@ class GhostHandsSettingsWindow(QWidget):
         self.setMinimumSize(500, 440)
         self.resize(580, 560)
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.WindowStaysOnTopHint)
+        self.perm_checked.connect(self._apply_perm_result)
         self._apply_qss()
         self._build()
 
@@ -615,6 +667,11 @@ class GhostHandsSettingsWindow(QWidget):
         k_row.addWidget(self.key_ed, 1)
         k_row.addWidget(eye)
         lay.addLayout(k_row)
+        self.key_status_lbl = QLabel("")
+        self.key_status_lbl.setProperty("muted", True)
+        self.key_ed.textChanged.connect(self._update_key_status)
+        self._update_key_status()
+        lay.addWidget(self.key_status_lbl)
 
         lbl_m = QLabel("Model")
         lbl_m.setStyleSheet("font-weight: 700;")
@@ -647,6 +704,9 @@ class GhostHandsSettingsWindow(QWidget):
             self.voice_cb.setCurrentIndex(vi)
         v_row.addWidget(self.voice_cb, 1)
         c_lay.addLayout(v_row)
+        self.live_vision_chk = QCheckBox("Include live screen vision in Gemini Live")
+        self.live_vision_chk.setChecked(bool(getattr(self.settings, "live_vision", True)))
+        c_lay.addWidget(self.live_vision_chk)
         lay.addWidget(card)
 
         w_row = QHBoxLayout()
@@ -660,9 +720,52 @@ class GhostHandsSettingsWindow(QWidget):
         w_row.addWidget(self.whisper_cb, 1)
         lay.addLayout(w_row)
 
+        test_btn = QPushButton("Check configuration")
+        test_btn.setObjectName("ghostBtn")
+        test_btn.clicked.connect(self._check_connection_config)
+        lay.addWidget(test_btn, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.config_status_lbl = QLabel("")
+        self.config_status_lbl.setProperty("muted", True)
+        self.config_status_lbl.setWordWrap(True)
+        lay.addWidget(self.config_status_lbl)
+
         lay.addStretch(1)
         self._on_provider_changed()
         return w
+
+    def _update_key_status(self, *_args) -> None:
+        key = self.key_ed.text().strip()
+        if not key:
+            self.key_status_lbl.setText("No key saved — locally hosted providers can work without one.")
+        else:
+            masked = key[:4] + "…" + key[-4:] if len(key) > 10 else "••••"
+            self.key_status_lbl.setText(f"Key saved locally ({masked}) · hidden from git")
+
+    def _check_connection_config(self) -> None:
+        pid = str(self.provider_cb.currentData() or "gemini")
+        key = self.key_ed.text().strip()
+        model = self.model_cb.currentText().strip()
+        local = pid in {"ollama", "studio", "minicpm"}
+        problems: list[str] = []
+        if not local and not key:
+            problems.append("add an API key for this provider")
+        if key and len(key) < 12:
+            problems.append("API key looks too short")
+        if not model:
+            problems.append("choose or type a model")
+        from base.providers_catalog import is_live_only_model
+
+        if problems:
+            self.config_status_lbl.setText("⚠ " + "; ".join(problems) + ".")
+            self.config_status_lbl.setStyleSheet(f"color: {self.palette.warn}; font-size: 11px;")
+            return
+        hint = (
+            "✓ Ready. This is a Live model — click 'Live' on the bar for real-time voice + vision."
+            if is_live_only_model(model)
+            else "✓ Configuration looks good. Click Save & Apply."
+        )
+        self.config_status_lbl.setText(hint)
+        self.config_status_lbl.setStyleSheet(f"color: {self.palette.ok}; font-size: 11px;")
 
     def _on_provider_changed(self) -> None:
         pid = str(self.provider_cb.currentData() or "gemini")
@@ -723,16 +826,35 @@ class GhostHandsSettingsWindow(QWidget):
         lay.addStretch(1)
         return w
 
+    def _apply_perm_result(self, lbl: QLabel, ok: bool, msg: str = "") -> None:
+        lbl.setText("✓ Ready" if ok else ("Check mic" if "mic" in msg.lower() else "Unavailable"))
+        lbl.setToolTip(msg)
+        lbl.setStyleSheet(f"color: {self.palette.ok if ok else self.palette.warn}; font-weight: 600;")
+
     def _test_screen(self) -> None:
-        ok = capture_screen_base64() is not None
-        self.perm_screen_lbl.setText("✓ Ready" if ok else "Unavailable")
-        self.perm_screen_lbl.setStyleSheet(f"color: {self.palette.ok if ok else self.palette.warn}; font-weight: 600;")
+        self.perm_screen_lbl.setText("Checking…")
+
+        def _worker() -> None:
+            try:
+                ok = capture_screen_base64() is not None
+                msg = "Screen capture works." if ok else "Screen capture unavailable."
+            except Exception as exc:
+                ok, msg = False, _short_err(exc)
+            self.perm_checked.emit(self.perm_screen_lbl, ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _test_mic(self) -> None:
-        ok, msg = check_microphone()
-        self.perm_mic_lbl.setText("✓ Ready" if ok else "Check mic")
-        self.perm_mic_lbl.setToolTip(msg)
-        self.perm_mic_lbl.setStyleSheet(f"color: {self.palette.ok if ok else self.palette.warn}; font-weight: 600;")
+        self.perm_mic_lbl.setText("Checking…")
+
+        def _worker() -> None:
+            try:
+                ok, msg = check_microphone()
+            except Exception as exc:
+                ok, msg = False, _short_err(exc)
+            self.perm_checked.emit(self.perm_mic_lbl, ok, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _build_preferences_tab(self) -> QWidget:
         w = QWidget()
@@ -821,6 +943,7 @@ class GhostHandsSettingsWindow(QWidget):
         self.settings.speak_replies = self.speak_chk.isChecked()
         self.settings.whisper_model = str(self.whisper_cb.currentData() or "base")
         self.settings.reply_voice = str(self.voice_cb.currentData() or "Puck")
+        self.settings.live_vision = self.live_vision_chk.isChecked()
         chosen_mode = str(self.review_cb.currentData() or "drive").lower()
         if chosen_mode in {"drive", "dry_run", "guide"}:
             self.settings.mode = chosen_mode
@@ -850,9 +973,19 @@ class GhostHandsBarWindow(QWidget):
         self.signals.mic_state.connect(self._on_mic_state)
         self.signals.activity_updated.connect(self._sync_task_strip)
         self.signals.overlay_visible.connect(self._on_overlay_visibility)
+        self.signals.live_state.connect(self._on_live_state)
+        self._mic_retries = 0
+        self._user_muted = False
+        self._elapsed_started = 0.0
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.timeout.connect(self._tick_busy_elapsed)
+        self._reply_timer = QTimer(self)
+        self._reply_timer.setSingleShot(True)
+        self._reply_timer.timeout.connect(lambda: self.reply_row.setVisible(False) if hasattr(self, "reply_row") else None)
 
         self.listener = ContinuousVoiceListener()
         self._live_session: GeminiLiveSession | None = None
+        self._live_state = "off"
         self._settings_win: GhostHandsSettingsWindow | None = None
         self._busy = False
         self._compact = False
@@ -904,8 +1037,8 @@ class GhostHandsBarWindow(QWidget):
 
         mid = QVBoxLayout()
         mid.setSpacing(3)
-        self.input_ed = QLineEdit()
-        self.input_ed.setPlaceholderText("Ask GhostHands… (or just speak)")
+        self.input_ed = _CommandLineEdit()
+        self.input_ed.setPlaceholderText("Ask GhostHands… (↑/↓ history · Ctrl+Enter to send)")
         self.input_ed.setMinimumHeight(34)
         self.input_ed.returnPressed.connect(self._submit_text)
         self.subtitle_lbl = QLabel(self._default_subtitle())
@@ -985,10 +1118,17 @@ class GhostHandsBarWindow(QWidget):
         self.setFixedWidth(540)
         self.adjustSize()
 
+        QShortcut(QKeySequence("Ctrl+Return"), self, activated=self._submit_text)
+        QShortcut(QKeySequence("Ctrl+L"), self, activated=self._toggle_gemini_live)
+        QShortcut(QKeySequence("Ctrl+M"), self, activated=self._toggle_voice)
+        QShortcut(QKeySequence("Ctrl+,"), self, activated=self._open_settings)
+        QShortcut(QKeySequence("Escape"), self, activated=self._stop_active)
+
     def _default_subtitle(self) -> str:
         prov = PROVIDER_NAMES.get(self.settings.provider, self.settings.provider or "Local").split("·")[0].strip()
         mic_state = "Listening" if self.listener.is_running else "Mic off"
-        return f"● {prov} · {self.settings.model or 'local'} · {mic_state}"
+        live_tag = " · Live" if self._live_state in {"connecting", "live", "reconnecting"} else ""
+        return f"● {prov} · {self.settings.model or 'local'} · {mic_state}{live_tag}"
 
     def _apply_theme(self) -> None:
         pal = self.palette
@@ -1017,7 +1157,7 @@ class GhostHandsBarWindow(QWidget):
             w.palette = pal
             w.update()
         self._style_talk_btn(self.listener.is_running)
-        self._style_live_btn(self._live_session is not None and self._live_session.is_running)
+        self._style_live_btn(self._live_state)
 
     def _place_side_dock(self) -> None:
         scr = QApplication.primaryScreen()
@@ -1108,12 +1248,15 @@ class GhostHandsBarWindow(QWidget):
 
     def _toggle_compact(self) -> None:
         self._compact = not self._compact
-        for w in (self.input_ed, self.subtitle_lbl, self.settings_btn, self.live_btn, self.send_btn):
+        for w in (self.input_ed, self.subtitle_lbl, self.send_btn):
             w.setVisible(not self._compact)
+        for w in (self.mic_btn, self.live_btn, self.settings_btn):
+            w.setVisible(True)
         self.compact_lbl.setVisible(self._compact)
         self.chevron_btn.kind = "chevron_down" if self._compact else "chevron_up"
+        self.chevron_btn.setToolTip("Expand bar" if self._compact else "Compact mode")
         self.chevron_btn.update()
-        self.setFixedWidth(220 if self._compact else 540)
+        self.setFixedWidth(380 if self._compact else 540)
         self.adjustSize()
 
     def _sync_task_strip(self) -> None:
@@ -1122,7 +1265,17 @@ class GhostHandsBarWindow(QWidget):
             self.task_strip.setVisible(True)
         else:
             self.task_strip.setVisible(False)
+        if self._settings_win is not None and self._settings_win.isVisible():
+            self._settings_win.activity_updated.emit()
         self.adjustSize()
+
+    def _tick_busy_elapsed(self) -> None:
+        if self._busy and self._elapsed_started:
+            secs = int(time.monotonic() - self._elapsed_started)
+            self.subtitle_lbl.setText(f"● Working… {secs}s")
+            self.subtitle_lbl.setStyleSheet(
+                f"color: {self.palette.accent_text}; font-size: 11px; padding-left: 4px;"
+            )
 
     def _set_status(self, text: str, active: bool) -> None:
         self.subtitle_lbl.setText(text)
@@ -1130,62 +1283,153 @@ class GhostHandsBarWindow(QWidget):
             f"color: {self.palette.accent_text if active else self.palette.text_muted}; font-size: 11px; padding-left: 4px;"
         )
         self.send_btn.set_busy(active)
-        self.stop_btn.setVisible(active or (self._live_session is not None and self._live_session.is_running))
+        self.stop_btn.setVisible(active or self._live_state in {"connecting", "live", "reconnecting"})
+        if active and self._busy and text.startswith("● Working"):
+            self._elapsed_started = time.monotonic()
+            self._elapsed_timer.start(1000)
+        else:
+            self._elapsed_timer.stop()
+            self._elapsed_started = 0.0
+        if self._tray is not None:
+            self._tray.setToolTip(f"GhostHands · {text[:80]}")
         self.adjustSize()
 
     def _on_audio_level(self, lv: float) -> None:
         self.orb_btn.set_level(lv)
-        if not self.listener.is_running or self._busy:
+        if self._live_state in {"connecting", "live", "reconnecting"} or not self.listener.is_running or self._busy:
             return
         want = "◉ Hearing" if lv > 0.14 else "● Listening"
         if self.mic_btn.text() != want:
             self.mic_btn.setText(want)
 
-    def _style_talk_btn(self, listening: bool) -> None:
+    def _style_talk_btn(self, listening: bool, label: str | None = None) -> None:
         pal = self.palette
         if listening:
-            self.mic_btn.setText("● Listening")
+            self.mic_btn.setText(label or "● Listening")
             self.mic_btn.setStyleSheet(
                 f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {pal.accent}, stop:1 {pal.accent_end});"
                 " color: #0B0F19; border: none; border-radius: 17px; padding: 0 14px; font-weight: 800; font-size: 12px; }}"
             )
         else:
-            self.mic_btn.setText("○ Talk")
+            self.mic_btn.setText(label or "○ Talk")
             self.mic_btn.setStyleSheet(
                 f"QPushButton {{ background: {pal.surface}; color: {pal.text};"
                 f" border: 1px solid {pal.border}; border-radius: 17px; padding: 0 14px; font-weight: 700; font-size: 12px; }}"
                 f" QPushButton:hover {{ border: 1px solid {pal.accent}; }}"
             )
 
-    def _style_live_btn(self, live_on: bool) -> None:
+    def _style_live_btn(self, state: str) -> None:
         pal = self.palette
-        if live_on:
-            self.live_btn.setText("■ Live On")
-            self.live_btn.setStyleSheet(
+        styles = {
+            "live": (
+                "■ Live On",
                 "QPushButton { background: #EF4444; color: #FFFFFF; border: none;"
-                " border-radius: 17px; padding: 0 12px; font-weight: 800; font-size: 12px; }"
-            )
-        else:
-            self.live_btn.setText("Live")
-            self.live_btn.setStyleSheet(
+                " border-radius: 17px; padding: 0 12px; font-weight: 800; font-size: 12px; }",
+                "Gemini Live active — click to stop (Ctrl+L). Typed commands go straight to Live.",
+            ),
+            "connecting": (
+                "◌ Connecting",
+                "QPushButton { background: #D97706; color: #FFFFFF; border: none;"
+                " border-radius: 17px; padding: 0 12px; font-weight: 700; font-size: 12px; }",
+                "Connecting to Gemini Live… (Ctrl+L to cancel)",
+            ),
+            "reconnecting": (
+                "↻ Reconnecting",
+                "QPushButton { background: #D97706; color: #FFFFFF; border: none;"
+                " border-radius: 17px; padding: 0 12px; font-weight: 700; font-size: 12px; }",
+                "Connection dropped — automatically reconnecting (Ctrl+L to stop)",
+            ),
+            "error": (
+                "↻ Retry Live",
+                "QPushButton { background: #DC2626; color: #FFFFFF; border: none;"
+                " border-radius: 17px; padding: 0 12px; font-weight: 800; font-size: 12px; }",
+                "Live stopped — click to retry with a fresh session",
+            ),
+        }
+        label, qss, tip = styles.get(
+            state,
+            (
+                "Live",
                 f"QPushButton {{ background: {pal.surface}; color: {pal.accent_text};"
                 f" border: 1px solid {pal.border}; border-radius: 17px; padding: 0 12px; font-weight: 700; font-size: 12px; }}"
-                f" QPushButton:hover {{ border: 1px solid {pal.accent}; }}"
-            )
+                f" QPushButton:hover {{ border: 1px solid {pal.accent}; }}",
+                "Start Gemini Live real-time voice + vision (Ctrl+L)",
+            ),
+        )
+        self.live_btn.setText(label)
+        self.live_btn.setStyleSheet(qss)
+        self.live_btn.setToolTip(tip)
+        self.orb_btn.setToolTip(f"GhostHands · {label}")
+
+    def _on_live_state(self, state: str, message: str = "") -> None:
+        """React to GeminiLiveSession state changes so the UI never shows a dead 'Live On'."""
+        if (
+            state != "off"
+            and self._live_session is not None
+            and getattr(self._live_session, "stop_event", None) is not None
+            and self._live_session.stop_event.is_set()
+        ):
+            return
+        self._live_state = state
+        self._style_live_btn(state)
+        if state == "live":
+            self._style_talk_btn(True, "● Live Mic")
+            self.compact_lbl.setText("Live")
+            self.signals.status.emit(f"Live · {message[:60]}" if message else "Live · Speak anytime", True)
+        elif state == "connecting":
+            self._style_talk_btn(True, "◌ Live Mic")
+            self.signals.status.emit("Live · Connecting…", True)
+        elif state == "reconnecting":
+            self._style_talk_btn(True, "↻ Live Mic")
+            self.signals.status.emit("Live · Reconnecting…", True)
+        elif state == "error":
+            self.signals.reply.emit(f"Live error: {_short_err(message)}")
+            self.signals.status.emit("Live paused — click Retry Live", False)
+            self._style_talk_btn(self.listener.is_running)
+            if bool(getattr(self.settings, "always_listen", True)) and not self._user_muted:
+                self._start_voice()
+        else:
+            self._style_talk_btn(self.listener.is_running)
+            self.compact_lbl.setText("Listening" if self.listener.is_running else "Mic off")
+            self.signals.status.emit(self._default_subtitle(), False)
 
     def _on_mic_state(self, running: bool) -> None:
+        live_busy = self._live_state in {"connecting", "live", "reconnecting"}
+        if live_busy:
+            return
+        if running:
+            self._mic_retries = 0
+        elif not self._user_muted and bool(getattr(self.settings, "always_listen", True)) and self._mic_retries < 5:
+            self._mic_retries += 1
+            QTimer.singleShot(2500, self._retry_voice)
         self._style_talk_btn(running)
         self.compact_lbl.setText("Listening" if running else "Mic off")
-        if not self._busy and not (self._live_session and self._live_session.is_running):
+        if not self._busy and not live_busy:
             self._set_status(self._default_subtitle(), False)
+
+    def _retry_voice(self) -> None:
+        if self._user_muted or self._is_live_active() or self.listener.is_running:
+            return
+        if not bool(getattr(self.settings, "always_listen", True)):
+            return
+        if self._mic_retries <= 5:
+            self._start_voice()
 
     def _show_reply(self, text: str) -> None:
         self.reply_lbl.setText(text)
+        is_error = text.lower().startswith(("error:", "live error:", "mic error:", "voice error:")) or "⚠" in text
+        self.reply_lbl.setStyleSheet(
+            f"color: {self.palette.warn if is_error else self.palette.text}; font-size: 12px; background: transparent;"
+        )
         self.reply_row.setVisible(bool(text.strip()))
+        if text.startswith("Sent to Live:") or text.startswith("Live settings applied"):
+            self._reply_timer.start(4000)
+        else:
+            self._reply_timer.stop()
         self.adjustSize()
 
     def _is_live_active(self) -> bool:
-        return self._live_session is not None and self._live_session.is_running
+        return self._live_state in {"connecting", "live", "reconnecting"} and self._live_session is not None
 
     def _start_voice(self) -> None:
         if self.listener.is_running:
@@ -1209,13 +1453,17 @@ class GhostHandsBarWindow(QWidget):
 
     def _toggle_voice(self) -> None:
         if self._is_live_active():
-            self._live_session.stop()
-            self._live_session = None
-            self._style_live_btn(False)
+            self._user_muted = True
+            self._stop_live_session()
+            self.signals.status.emit(self._default_subtitle(), False)
+            return
         if self.listener.is_running:
+            self._user_muted = True
             self.listener.stop()
             self.signals.mic_state.emit(False)
         else:
+            self._user_muted = False
+            self._mic_retries = 0
             self._start_voice()
 
     def _on_voice_wav(self, wav_bytes: bytes) -> None:
@@ -1247,6 +1495,22 @@ class GhostHandsBarWindow(QWidget):
         if not prompt or self._busy:
             return
         self.input_ed.clear()
+        self.input_ed.remember(prompt)
+        if self._is_live_active() and self._live_session is not None:
+            # Send through the single Live WebSocket — never start a competing REST task.
+            self._live_session.send_text(prompt)
+            self.signals.reply.emit(f"Sent to Live: {prompt}")
+            self.signals.status.emit("Live · Sending…", True)
+            self.activity.record(
+                ActivityEntry(
+                    status="Live",
+                    provider="gemini-live",
+                    elapsed_ms=0,
+                    steps=[StepRecord(action="live_text", state="Sent", ms=0)],
+                )
+            )
+            self.signals.activity_updated.emit()
+            return
         self._run_prompt_async(prompt)
 
     def _run_prompt_async(self, prompt: str) -> None:
@@ -1287,6 +1551,15 @@ class GhostHandsBarWindow(QWidget):
                     )
                     self.signals.reply.emit(str(res.get("reply") or "Done."))
             except Exception as exc:
+                elapsed = int((time.monotonic() - t0) * 1000)
+                self.activity.record(
+                    ActivityEntry(
+                        status="Error",
+                        provider=str(self.settings.provider),
+                        elapsed_ms=elapsed,
+                        hint=_short_err(exc),
+                    )
+                )
                 self.signals.reply.emit(f"Error: {_short_err(exc)}")
             finally:
                 self._busy = False
@@ -1295,43 +1568,52 @@ class GhostHandsBarWindow(QWidget):
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _toggle_gemini_live(self) -> None:
-        if self._live_session is not None and self._live_session.is_running:
+    def _stop_live_session(self) -> None:
+        if self._live_session is not None:
             self._live_session.stop()
             self._live_session = None
-            self._style_live_btn(False)
-            if bool(getattr(self.settings, "always_listen", True)):
-                self._start_voice()
-            self.signals.status.emit(self._default_subtitle(), False)
-            return
+        self._live_state = "off"
+        self._style_live_btn("off")
+
+    def _start_live_session(self) -> None:
         key = resolve_api_key(self.settings)
         if not key:
             self.signals.reply.emit("Set your Gemini API key in Settings first.")
             return
+        self._stop_live_session()
         if self.listener.is_running:
             self.listener.stop()
             self.signals.mic_state.emit(False)
 
         live_model = self.settings.model or "gemini-live-1"
         chosen_voice = str(getattr(self.settings, "reply_voice", "Puck") or "Puck")
+        self._live_state = "connecting"
+        self._style_live_btn("connecting")
+        self.signals.status.emit("Live · Connecting…", True)
         self._live_session = GeminiLiveSession(
             settings=self.settings,
             api_key=key,
             model=live_model,
             voice=chosen_voice,
-            enable_vision=True,
-            on_status=lambda m: self.signals.status.emit(f"Live · {m[:48]}", True),
+            enable_vision=bool(getattr(self.settings, "live_vision", True)),
+            on_status=lambda m: self.signals.status.emit(f"Live · {m[:60]}", True),
             on_transcript=lambda role, t: self.signals.reply.emit(f"{role}: {t}"),
+            on_state=lambda state, msg: self.signals.live_state.emit(state, msg),
         )
         self._live_session.orchestrator.bus.subscribe(self._on_bus_event)
         self._live_session.start_background()
-        self._style_live_btn(True)
+
+    def _toggle_gemini_live(self) -> None:
+        if self._live_state in {"connecting", "live", "reconnecting"}:
+            self._stop_live_session()
+            if bool(getattr(self.settings, "always_listen", True)):
+                self._start_voice()
+            self.signals.status.emit(self._default_subtitle(), False)
+            return
+        self._start_live_session()
 
     def _stop_active(self) -> None:
-        if self._live_session is not None:
-            self._live_session.stop()
-            self._live_session = None
-        self._style_live_btn(False)
+        self._stop_live_session()
         self._busy = False
         self.signals.status.emit(self._default_subtitle(), False)
 
@@ -1340,17 +1622,23 @@ class GhostHandsBarWindow(QWidget):
             self._settings_win = GhostHandsSettingsWindow(self.settings, self.activity, self.palette)
             self._settings_win.saved.connect(self._on_settings_saved)
             self._settings_win.quit_requested.connect(self._quit_app)
+            self._settings_win.activity_updated.connect(self._settings_win._refresh_activity_ui)
         self._settings_win.show()
         self._settings_win.raise_()
         self._settings_win.activateWindow()
 
     def _on_settings_saved(self, theme_name: str) -> None:
+        was_live = self._live_state in {"connecting", "live", "reconnecting"}
         self.settings = load_settings()
         self.orchestrator.update_settings(self.settings)
         self.palette = get_ghosthands_palette(theme_name)
         self._apply_theme()
         from base.providers_catalog import is_live_only_model
 
+        if was_live:
+            self._start_live_session()
+            self._show_reply("Live settings applied — reconnected with your new model, voice and vision choice.")
+            return
         if is_live_only_model(self.settings.model):
             if self.listener.is_running:
                 self.listener.stop()
@@ -1380,7 +1668,7 @@ class GhostHandsBarWindow(QWidget):
     def contextMenuEvent(self, event) -> None:  # noqa: N802
         menu = QMenu(self)
         act_mic = menu.addAction("Mute Always-On Mic" if self.listener.is_running else "Enable Always-On Mic")
-        live_on = self._live_session is not None and self._live_session.is_running
+        live_on = self._is_live_active()
         act_live = menu.addAction("Stop Gemini Live" if live_on else "Start Gemini Live")
         act_set = menu.addAction("Settings && Activity…")
         act_theme = menu.addAction("Switch to Light Theme" if self.palette.name == "dark" else "Switch to Dark Theme")
